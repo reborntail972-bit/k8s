@@ -1,0 +1,185 @@
+{{/*
+=============================================================================
+  Microservices sans etat : un Deployment + un Service par entree de
+  .Values.microservices
+=============================================================================
+
+Un seul template genere les quatre microservices (web, jobs-api,
+applicants-api, identity-api). Tout ce qui differe entre eux (image, replicas,
+ressources, sondes, variables d'environnement, affinite) est decrit dans
+values.yaml. Resultat : ajouter un microservice ne demande aucune modification
+de template, et les differences entre services sont lisibles d'un seul coup
+d'oeil dans les values.
+*/}}
+{{- $root := . -}}
+{{- $secretName := .Values.secrets.sqlSecretName | default "dotnetgigs-sql" -}}
+
+{{- range $name, $c := .Values.microservices }}
+{{- if $c.enabled }}
+{{- $tier := ternary "frontend" "backend" (eq $name "web") }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" $name "tier" $tier) | nindent 4 }}
+spec:
+  {{- if not (and $c.hpa $c.hpa.enabled) }}
+  {{/*
+    Le champ replicas est volontairement OMIS quand un HPA gere ce composant.
+    Sinon, chaque "helm upgrade" reimposerait le nombre de replicas des values
+    et ecraserait la decision de l'autoscaler, provoquant un va-et-vient du
+    nombre de pods a chaque deploiement.
+  */}}
+  replicas: {{ $c.replicaCount | default 1 }}
+  {{- end }}
+
+  revisionHistoryLimit: 3
+
+  # Mise a jour sans interruption de service : on ajoute un pod neuf avant de
+  # retirer un ancien, et on n'en retire jamais plus d'un a la fois.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+
+  selector:
+    matchLabels:
+      {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" $name) | nindent 6 }}
+
+  template:
+    metadata:
+      labels:
+        {{- include "dotnetgigs.labels" (dict "ctx" $root "component" $name "tier" $tier) | nindent 8 }}
+      annotations:
+        # Force le redemarrage des pods quand le Secret change (rotation du mot
+        # de passe SQL) : sans cela, les pods garderaient l'ancienne valeur.
+        checksum/secret-sql: {{ include (print $root.Template.BasePath "/secret-sql.yaml") $root | sha256sum }}
+        {{- with $root.Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with $root.Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      {{- if and $c.serviceAccount $c.serviceAccount.create }}
+      serviceAccountName: {{ $c.serviceAccount.name | default $name }}
+      {{- else }}
+      # Aucun besoin de parler a l'API Kubernetes : on refuse le montage
+      # automatique du jeton du ServiceAccount par defaut, qui serait sinon
+      # exploitable depuis le conteneur en cas de compromission.
+      automountServiceAccountToken: false
+      {{- end }}
+
+      # Laisse le temps a ASP.NET Core de terminer les requetes en cours avant
+      # l'arret du pod (drain propre lors des mises a jour et du scale-down).
+      terminationGracePeriodSeconds: {{ $root.Values.terminationGracePeriodSeconds | default 30 }}
+
+      affinity:
+        {{- include "dotnetgigs.affinity" (dict "ctx" $root "component" $c "name" $name) | nindent 8 }}
+
+      containers:
+        - name: {{ $name }}
+          image: {{ include "dotnetgigs.image" (dict "ctx" $root "image" $c.image "public" $c.publicImage) }}
+          imagePullPolicy: {{ $root.Values.global.imagePullPolicy | default "IfNotPresent" }}
+
+          ports:
+            - name: http
+              containerPort: {{ $c.containerPort | default 80 }}
+              protocol: TCP
+
+          securityContext:
+            {{- include "dotnetgigs.containerSecurityContext" $root | nindent 12 }}
+
+          env:
+            {{- with $root.Values.logLevel }}
+            # Niveau de journalisation, surcharge de appsettings.json.
+            # Le double underscore correspond a l'imbrication des sections :
+            # Logging:LogLevel:Default -> Logging__LogLevel__Default
+            - name: Logging__LogLevel__Default
+              value: {{ . | quote }}
+            {{- end }}
+            # A SAVOIR - couleurs ANSI dans les logs ASP.NET Core
+            #
+            # Le journaliseur console d'ASP.NET Core colore le niveau avec des
+            # sequences d'echappement ANSI. La ligne ecrite sur la sortie
+            # standard n'est donc pas
+            #     fail: Microsoft.AspNetCore.Diagnostics...[0]
+            # mais
+            #     \x1b[41m\x1b[30mfail\x1b[39m\x1b[22m\x1b[49m: ...
+            #
+            # Invisibles dans un terminal, ces codes sont bien presents dans le
+            # fichier de log du conteneur et empechent l'extraction du niveau.
+            #
+            # On pourrait croire qu'il suffit d'ajouter la variable
+            # Logging__Console__DisableColors=true. C'est inefficace ici :
+            # ASP.NET Core 2.1 ne sait pas lier les options specifiques d'un
+            # fournisseur de journalisation depuis la configuration (cette
+            # liaison n'arrive qu'avec .NET Core 3.0). La variable est
+            # simplement ignoree, ce qui a ete verifie sur le cluster.
+            #
+            # La prise en charge est donc faite cote collecte : le parseur de
+            # Fluent Bit absorbe les sequences ANSI
+            # (voir infra/logging/fluent-bit-values.yaml). Aucune modification
+            # du code applicatif n'est necessaire.
+            {{- with $c.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if $c.useSqlConnectionString }}
+            # La chaine de connexion (qui contient le mot de passe) vient du
+            # Secret : elle n'apparait pas dans ce manifeste.
+            - name: ConnectionString
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: connectionstring-{{ $name }}
+            {{- end }}
+
+          # Requetes ET limites sur le CPU, la memoire et le stockage ephemere
+          # (exigence de l'enonce : "limite de consommation CPU, memoire et
+          # disque ainsi que des demandes de ressources definies").
+          resources:
+            {{- toYaml $c.resources | nindent 12 }}
+
+          {{- with $c.startupProbe }}
+          # Sonde de demarrage : tant qu'elle echoue, readiness et liveness
+          # sont suspendues. Cela autorise un demarrage lent sans devoir
+          # relacher la sonde de vivacite ensuite.
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $c.readinessProbe }}
+          # Sonde de preparation : retire le pod du Service s'il ne peut plus
+          # servir (dependance indisponible), sans le redemarrer.
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $c.livenessProbe }}
+          # Sonde de vivacite : redemarre le conteneur s'il est bloque.
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" $name "tier" $tier) | nindent 4 }}
+spec:
+  # ClusterIP pour TOUS les services, y compris web : l'exposition vers
+  # l'exterieur passe exclusivement par l'Ingress (donc par HTTPS).
+  type: {{ $c.service.type | default "ClusterIP" }}
+  selector:
+    {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" $name) | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $c.service.port | default 80 }}
+      targetPort: http
+      protocol: TCP
+{{- end }}
+{{- end }}

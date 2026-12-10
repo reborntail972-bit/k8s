@@ -1,0 +1,84 @@
+# =============================================================================
+#  Kibana - exploration et tableaux de bord des logs (le "K" de EFK)
+# =============================================================================
+#
+#  Chart : elastic/kibana, VERSION 7.17.3 (alignee sur Elasticsearch)
+#
+#  Installation :
+#    helm upgrade --install kibana elastic/kibana \
+#      --version 7.17.3 \
+#      --namespace logging \
+#      -f infra/logging/kibana-values.yaml
+#
+#  La version de Kibana doit correspondre a celle d'Elasticsearch. Kibana
+#  refuse de demarrer face a un Elasticsearch de version differente
+#  ("Incompatible Elasticsearch version").
+# =============================================================================
+
+# Meme raison que pour Elasticsearch : l'image 7.17.3 embarque un JDK/Node
+# incompatible avec les cgroups v2 utilises par containerd sous WSL2.
+imageTag: "7.17.28"
+
+# Nom du Service Elasticsearch cree par le chart elasticsearch
+# (clusterName + "-master").
+elasticsearchHosts: "http://dotnetgigs-logs-master:9200"
+
+replicas: 1
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+# Placement sur le noeud "data", avec Elasticsearch : les requetes de Kibana
+# restent alors internes au noeud.
+nodeAffinity:
+  preferredDuringSchedulingIgnoredDuringExecution:
+    - weight: 40
+      preference:
+        matchExpressions:
+          - key: role
+            operator: In
+            values: ["data"]
+
+kibanaConfig:
+  kibana.yml: |
+    server.name: dotnetgigs-kibana
+    server.host: "0.0.0.0"
+
+    # Cle de chiffrement des objets sauvegardes (vues de donnees, tableaux de
+    # bord). Sans valeur fixe, Kibana en genere une aleatoire a chaque
+    # demarrage et les objets sauvegardes deviennent illisibles apres un
+    # redemarrage du pod : les tableaux de bord de la demonstration seraient
+    # perdus.
+    #
+    # Valeur de developpement uniquement. En production, elle doit provenir
+    # d'un Secret.
+    xpack.encryptedSavedObjects.encryptionKey: "dotnetgigs-kibana-saved-objects-key-32chars"
+    xpack.reporting.encryptionKey: "dotnetgigs-kibana-reporting-key-32characters"
+    xpack.security.encryptionKey: "dotnetgigs-kibana-security-key-32charslong"
+
+# Demarrage lent : Kibana met 1 a 3 minutes a s'initialiser (optimisation des
+# bundles, migration des index systeme). La sonde par defaut du chart est trop
+# stricte sur un cluster local.
+healthCheckPath: /app/kibana
+
+# -----------------------------------------------------------------------------
+#  Exposition
+# -----------------------------------------------------------------------------
+#  Pas d'Ingress : l'enonce impose que seules les applications ayant besoin
+#  d'etre appelees de l'exterieur soient exposees. Kibana est un outil interne.
+#
+#  Acces :
+#    kubectl -n logging port-forward svc/kibana-kibana 5601:5601
+#    puis http://localhost:5601
+# -----------------------------------------------------------------------------
+ingress:
+  enabled: false
+
+service:
+  type: ClusterIP
+  port: 5601

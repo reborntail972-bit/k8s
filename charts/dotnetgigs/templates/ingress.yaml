@@ -1,0 +1,66 @@
+{{/*
+=============================================================================
+  Exposition externe : Ingress HTTPS vers "web" uniquement
+=============================================================================
+
+Le chart cree la ressource Ingress mais PAS le controleur d'ingress, comme
+l'exige l'enonce. Le controleur (ingress-nginx) est un prerequis du cluster,
+installe une fois pour toutes par scripts/bootstrap-cluster.ps1.
+
+Seul "web" est reference ici. Les trois API, SQL Server, Redis et RabbitMQ
+n'ont aucune regle d'Ingress et leurs Services sont en ClusterIP : ils sont
+donc uniquement joignables depuis l'interieur du cluster.
+
+Le HTTPS est impose par les annotations ssl-redirect / force-ssl-redirect :
+toute requete arrivant en HTTP recoit une redirection 308 vers HTTPS.
+*/}}
+{{- if .Values.ingress.enabled -}}
+{{- if and .Values.ingress.tls.enabled .Values.ingress.tls.create }}
+{{/*
+Creation du Secret TLS depuis les values. Mode desactive par defaut : il
+obligerait a stocker une cle privee dans le depot Git. La methode recommandee
+est scripts/generate-tls-cert.ps1, qui genere le certificat auto-signe et cree
+le Secret directement dans le cluster.
+*/}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Values.ingress.tls.secretName }}
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" . "component" "web" "tier" "frontend") | nindent 4 }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ .Values.ingress.tls.cert | required "ingress.tls.cert est obligatoire quand ingress.tls.create vaut true" | b64enc }}
+  tls.key: {{ .Values.ingress.tls.key | required "ingress.tls.key est obligatoire quand ingress.tls.create vaut true" | b64enc }}
+---
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dotnetgigs
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" . "component" "web" "tier" "frontend") | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  {{- if .Values.ingress.tls.enabled }}
+  tls:
+    - hosts:
+        - {{ .Values.ingress.host | quote }}
+      secretName: {{ .Values.ingress.tls.secretName }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: {{ (index .Values.microservices "web").service.port | default 80 }}
+{{- end }}

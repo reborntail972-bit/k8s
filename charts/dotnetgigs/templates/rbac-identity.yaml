@@ -1,0 +1,87 @@
+{{/*
+=============================================================================
+  ServiceAccount dedie + RBAC restreint pour identity-api
+=============================================================================
+
+Exigence de l'enonce : "Utiliser un ServiceAccount dedie pour au moins un des
+microservices, avec des droits restreints (RBAC)".
+
+Demarche appliquee (moindre privilege) :
+
+  1. Par defaut, tout pod utilise le ServiceAccount "default" du namespace et
+     recoit automatiquement un jeton d'API monte dans le conteneur. Si le pod
+     est compromis, ce jeton est un point d'entree vers l'API Kubernetes.
+
+  2. identity-api recoit donc son propre ServiceAccount, isole du "default".
+
+  3. Les droits accordes sont volontairement minimaux : lecture seule
+     (get / list / watch) sur sa propre ConfigMap de configuration, et rien
+     d'autre. Aucun acces aux Secrets, aucun acces aux pods, aucun droit
+     d'ecriture, et une portee limitee au seul namespace (Role et non
+     ClusterRole).
+
+  4. Les AUTRES microservices se voient retirer le montage automatique du
+     jeton (automountServiceAccountToken: false dans le template des
+     Deployments) : ils n'ont aucun besoin de parler a l'API Kubernetes.
+
+Note d'honnetete technique : l'application identity.api n'appelle pas l'API
+Kubernetes. Ce ServiceAccount ne lui sert donc fonctionnellement a rien, et
+c'est exactement l'objectif : illustrer qu'un service doit porter une identite
+propre dotee du strict minimum de droits, au lieu d'heriter du compte par
+defaut du namespace.
+*/}}
+{{- $identity := index .Values.microservices "identity-api" -}}
+{{- if and $identity.enabled $identity.serviceAccount $identity.serviceAccount.create -}}
+{{- $saName := $identity.serviceAccount.name | default "identity-api" -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $saName }}
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" . "component" "identity-api" "tier" "backend") | nindent 4 }}
+# Le jeton n'est monte dans le pod que parce que c'est le seul service qui
+# porte une identite ; il reste inutilisable pour autre chose que la lecture
+# autorisee par le Role ci-dessous.
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $saName }}
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" . "component" "identity-api" "tier" "backend") | nindent 4 }}
+rules:
+  # Lecture seule, et uniquement sur la ConfigMap de ce service.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["identity-api-config"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $saName }}
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" . "component" "identity-api" "tier" "backend") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $saName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $saName }}
+    namespace: {{ .Release.Namespace }}
+---
+{{/*
+ConfigMap citee par le Role. Elle porte quelques parametres non sensibles et
+sert de cible concrete aux droits accordes.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: identity-api-config
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" . "component" "identity-api" "tier" "backend") | nindent 4 }}
+data:
+  Logging__LogLevel__Default: "Information"
+{{- end }}

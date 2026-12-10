@@ -1,0 +1,222 @@
+{{/*
+=============================================================================
+  NetworkPolicy : cloisonnement du trafic interne
+=============================================================================
+
+Principe applique : tout refuser par defaut en entree, puis ouvrir uniquement
+les flux reellement necessaires, port par port.
+
+Point important issu de l'analyse du code : contrairement a ce que suggere
+l'enonce, "web" n'appelle PAS applicants-api en HTTP. Le code de Web
+(Web/Services/) ne connait que IdentityApiUrl et JobsApiUrl. La relation
+web -> applicants passe par RabbitMQ : jobs-api publie un evenement lors d'une
+candidature, applicants-api le consomme. applicants-api ne recoit donc AUCUN
+flux HTTP entrant, et la politique ci-dessous le refuse explicitement.
+
+Attention : une NetworkPolicy n'est appliquee que si le CNI l'implemente.
+kindnet, le CNI par defaut de kind, les accepte sans jamais les appliquer :
+le cluster du projet utilise donc Calico (voir infra/kind/kind-cluster.yaml).
+Pour verifier qu'elles sont bien actives, voir la section "Verifier le
+cloisonnement reseau" du README.
+
+Les selecteurs s'appuient sur les etiquettes app.kubernetes.io/component, ce
+qui est l'une des raisons pour lesquelles l'etiquetage systematique demande par
+l'enonce est utile en pratique et pas seulement cosmetique.
+*/}}
+{{- if .Values.networkPolicies.enabled -}}
+{{- $root := . -}}
+
+{{- if .Values.networkPolicies.defaultDenyIngress }}
+# -----------------------------------------------------------------------------
+# 1. Refus par defaut de tout trafic ENTRANT dans le namespace.
+#    podSelector vide = s'applique a tous les pods du namespace.
+#    Le trafic SORTANT reste libre : le restreindre aussi casserait la
+#    resolution DNS (kube-dns) et les appels inter-services, pour un gain
+#    limite dans le cadre de ce projet.
+# -----------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" "network") | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+{{- end }}
+
+# -----------------------------------------------------------------------------
+# 2. web : joignable uniquement par le controleur d'ingress.
+#    Aucun autre pod du cluster ne peut appeler web directement.
+# -----------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-allow-ingress-controller
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" "web") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" "web") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              # Etiquette posee automatiquement par Kubernetes sur tous les
+              # namespaces depuis la version 1.21.
+              kubernetes.io/metadata.name: {{ $root.Values.networkPolicies.ingressControllerNamespace }}
+      ports:
+        - protocol: TCP
+          port: 80
+---
+
+# -----------------------------------------------------------------------------
+# 3. jobs-api et identity-api : joignables uniquement par web.
+#    Ce sont les deux seules API que le code de web appelle en HTTP.
+# -----------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: apis-allow-web
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" "network") | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - jobs-api
+          - identity-api
+      - key: app.kubernetes.io/instance
+        operator: In
+        values:
+          - {{ $root.Release.Name }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" "web") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 80
+---
+
+# -----------------------------------------------------------------------------
+# 4. sql-data : joignable uniquement par jobs-api et applicants-api, sur 1433.
+#    web n'a aucun acces direct a la base de donnees.
+# -----------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sql-data-allow-apis
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" "sql-data") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" "sql-data") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" "jobs-api") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" "applicants-api") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 1433
+---
+
+# -----------------------------------------------------------------------------
+# 5. user-data (Redis) : joignable uniquement par identity-api, sur 6379.
+# -----------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: user-data-allow-identity
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" "user-data") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" "user-data") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" "identity-api") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 6379
+---
+
+# -----------------------------------------------------------------------------
+# 6. rabbitmq : joignable uniquement par les trois API, sur le port AMQP.
+#    La console de management (15672) n'est volontairement ouverte a personne :
+#    on y accede ponctuellement par "kubectl port-forward", ce qui ne traverse
+#    pas le reseau de pods et echappe donc aux NetworkPolicy.
+# -----------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rabbitmq-allow-apis
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" "rabbitmq") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" "rabbitmq") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values:
+                  - jobs-api
+                  - applicants-api
+                  - identity-api
+      ports:
+        - protocol: TCP
+          port: 5672
+---
+
+{{- with .Values.networkPolicies.monitoringNamespaces }}
+# -----------------------------------------------------------------------------
+# 7. Supervision : Prometheus et la collecte de logs doivent pouvoir joindre
+#    tous les pods du namespace malgre le refus par defaut.
+# -----------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-monitoring
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" "network") | nindent 4 }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- range . }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+{{- end }}
+{{- end }}

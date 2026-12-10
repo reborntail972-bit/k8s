@@ -1,0 +1,126 @@
+# =============================================================================
+#  Surcharges pour le cluster de PRODUCTION Azure AKS
+# =============================================================================
+#
+#  helm upgrade --install dotnetgigs charts/dotnetgigs \
+#    --namespace dotnetgigs --create-namespace \
+#    -f charts/dotnetgigs/values-aks.yaml \
+#    --set global.imageRegistry=docker.io/VOTRE_COMPTE \
+#    --set ingress.host=dotnetgigs.VOTRE_IP.nip.io
+#
+#  A RENSEIGNER avant le deploiement :
+#    - global.imageRegistry  : votre compte Docker Hub (depot prive)
+#    - ingress.host          : nom DNS pointant vers l'IP publique de l'ingress
+#    - secrets.sqlPassword   : via --set ou un Secret externe, jamais en clair ici
+# =============================================================================
+
+global:
+  # Depot prive Docker Hub. Les images doivent y avoir ete poussees au
+  # prealable (scripts/push-images.ps1).
+  # Avec un registre ACR, remplacer par : <registre>.azurecr.io
+  imageRegistry: "docker.io/CHANGEME"
+
+  imagePullPolicy: IfNotPresent
+
+  # Indispensable pour un depot Docker Hub PRIVE : sans ce secret, le kubelet
+  # recoit une erreur d'authentification et les pods restent en ImagePullBackOff.
+  # Cree par scripts/create-pull-secret.ps1.
+  # Avec ACR attache au cluster (az aks update --attach-acr), ce bloc peut etre
+  # laisse vide : l'identite managee du cluster suffit.
+  imagePullSecrets:
+    - name: dockerhub-dotnetgigs
+
+commonLabels:
+  dotnetgigs.io/projet: conteneurisation-orchestration
+  dotnetgigs.io/environnement: production-aks
+
+# -----------------------------------------------------------------------------
+#  Haute disponibilite
+# -----------------------------------------------------------------------------
+#  Plus de replicas qu'en local : le cluster AKS doit comporter au moins
+#  3 noeuds pour que les regles d'anti-affinite repartissent reellement les
+#  replicas et qu'une panne de noeud ne coupe pas le service.
+# -----------------------------------------------------------------------------
+microservices:
+  web:
+    replicaCount: 3
+    hpa:
+      enabled: true
+      minReplicas: 3
+      maxReplicas: 10
+      targetCPUUtilizationPercentage: 70
+  jobs-api:
+    replicaCount: 2
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 8
+      targetCPUUtilizationPercentage: 70
+  applicants-api:
+    replicaCount: 2
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 6
+      targetCPUUtilizationPercentage: 70
+  identity-api:
+    replicaCount: 2
+
+# -----------------------------------------------------------------------------
+#  Stockage
+# -----------------------------------------------------------------------------
+#  managed-csi = disques Azure SSD standard, en ReadWriteOnce.
+#  Pour de meilleures performances sur SQL Server : managed-csi-premium.
+# -----------------------------------------------------------------------------
+infrastructure:
+  sql-data:
+    persistence:
+      storageClass: "managed-csi"
+      size: 32Gi
+    resources:
+      requests:
+        cpu: "1"
+        memory: 4Gi
+        ephemeral-storage: 1Gi
+      limits:
+        cpu: "2"
+        memory: 6Gi
+        ephemeral-storage: 4Gi
+  user-data:
+    persistence:
+      storageClass: "managed-csi"
+      size: 8Gi
+  rabbitmq:
+    persistence:
+      storageClass: "managed-csi"
+      size: 8Gi
+
+# -----------------------------------------------------------------------------
+#  Exposition
+# -----------------------------------------------------------------------------
+ingress:
+  enabled: true
+  className: nginx
+  # A remplacer par un vrai nom DNS. Astuce sans achat de domaine : nip.io
+  # resout automatiquement <n-importe-quoi>.<IP>.nip.io vers cette IP.
+  host: dotnetgigs.CHANGEME.nip.io
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "16m"
+  tls:
+    enabled: true
+    secretName: dotnetgigs-tls
+    create: false
+
+networkPolicies:
+  enabled: true
+  defaultDenyIngress: true
+  ingressControllerNamespace: ingress-nginx
+  monitoringNamespaces:
+    - monitoring
+    - logging
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2

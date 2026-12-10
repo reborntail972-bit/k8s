@@ -1,0 +1,142 @@
+# =============================================================================
+#  Elasticsearch - stockage et indexation des logs (le "E" de EFK)
+# =============================================================================
+#
+#  Chart : elastic/elasticsearch, VERSION 7.17.3 (epinglee, voir ci-dessous)
+#
+#  Installation :
+#    helm repo add elastic https://helm.elastic.co
+#    helm repo update
+#    helm upgrade --install elasticsearch elastic/elasticsearch \
+#      --version 7.17.3 \
+#      --namespace logging --create-namespace \
+#      -f infra/logging/elasticsearch-values.yaml
+#
+#  POURQUOI LA VERSION 7.17 ET NON LA 8.x
+#  --------------------------------------
+#  Le chart 8.x est concu pour fonctionner AVEC la securite X-Pack activee et
+#  s'avere difficile a utiliser sans elle. Deux blocages rencontres :
+#
+#    1. Le chart injecte toujours la variable cluster.initial_master_nodes.
+#       Combinee a discovery.type=single-node, Elasticsearch refuse de demarrer :
+#       "setting [cluster.initial_master_nodes] is not allowed when
+#        [discovery.type] is set to [single-node]".
+#
+#    2. Sa sonde de preparation exige la variable ELASTIC_PASSWORD et sort en
+#       erreur si elle est absente ("ELASTIC_PASSWORD variable is missing,
+#       exiting"), meme lorsque la securite est desactivee. Le pod ne devient
+#       donc jamais Ready.
+#
+#  La branche 7.17 fonctionne nativement en HTTP sans authentification, ce qui
+#  correspond a ce dont ce projet a besoin : un Elasticsearch interne au cluster,
+#  sans Ingress, qui ne stocke que des logs applicatifs. Elle consomme aussi
+#  moins de memoire, ce qui compte sur un cluster local a 4 CPU.
+#
+#  Pour une mise en production, il faudrait passer en 8.x AVEC la securite
+#  activee et propager certificats et mot de passe vers Kibana et Fluent Bit.
+# =============================================================================
+
+clusterName: dotnetgigs-logs
+
+# -----------------------------------------------------------------------------
+#  Version de l'image : surcharge OBLIGATOIRE
+# -----------------------------------------------------------------------------
+#  Le chart 7.17.3 pointe par defaut sur l'image 7.17.3, dont le JDK embarque
+#  ne sait pas lire les cgroups v2. Or containerd sous WSL2 (et les
+#  distributions Linux recentes) utilisent cgroup v2. Le lanceur de la JVM
+#  echoue alors au demarrage :
+#
+#    Exception in thread "main" java.lang.NullPointerException:
+#    Cannot invoke "jdk.internal.platform.CgroupInfo.getMountPoint()"
+#    because "anyController" is null
+#
+#  Le pod boucle en CrashLoopBackOff sans jamais demarrer. Un patch 7.17 plus
+#  recent embarque un JDK corrige : on epingle donc explicitement l'image.
+# -----------------------------------------------------------------------------
+imageTag: "7.17.28"
+
+# -----------------------------------------------------------------------------
+#  Topologie : un seul noeud
+# -----------------------------------------------------------------------------
+#  Le chart deploie 3 noeuds maitres par defaut, soit plus de 6 Go de memoire.
+#  Avec replicas=1 et minimumMasterNodes=1, le chart renseigne correctement
+#  cluster.initial_master_nodes avec le nom de l'unique noeud : la formation du
+#  cluster aboutit sans avoir recours a discovery.type=single-node.
+# -----------------------------------------------------------------------------
+replicas: 1
+minimumMasterNodes: 1
+
+esConfig:
+  elasticsearch.yml: |
+    cluster.name: dotnetgigs-logs
+    network.host: 0.0.0.0
+
+protocol: http
+httpPort: 9200
+
+# -----------------------------------------------------------------------------
+#  Ressources
+# -----------------------------------------------------------------------------
+#  Regle de dimensionnement d'Elasticsearch : le tas (heap) Java ne doit pas
+#  depasser la MOITIE de la limite memoire du conteneur. Le reste sert au cache
+#  de fichiers de Lucene, qui porte l'essentiel des performances de recherche.
+#
+#  Ici : tas de 1 Go pour une limite de 2 Go.
+#  Xms et Xmx sont IDENTIQUES a dessein : une JVM qui redimensionne son tas
+#  provoque des pauses de garbage collector et des timeouts de sonde.
+# -----------------------------------------------------------------------------
+esJavaOpts: "-Xms1g -Xmx1g"
+
+resources:
+  requests:
+    cpu: 200m
+    memory: 1536Mi
+  limits:
+    cpu: "1"
+    memory: 2Gi
+
+volumeClaimTemplate:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 8Gi
+
+# -----------------------------------------------------------------------------
+#  Placement
+# -----------------------------------------------------------------------------
+#  Noeud "data", avec Prometheus et les composants avec etat, afin de laisser
+#  les noeuds applicatifs aux microservices.
+#
+#  antiAffinity passe en "soft" : la valeur par defaut "hard" interdit a deux
+#  noeuds Elasticsearch de partager un meme noeud Kubernetes. Avec un unique
+#  replica cela fonctionnerait, mais la regle bloquerait toute montee en
+#  replicas sur ce cluster a 3 noeuds.
+# -----------------------------------------------------------------------------
+antiAffinity: "soft"
+
+nodeAffinity:
+  preferredDuringSchedulingIgnoredDuringExecution:
+    - weight: 40
+      preference:
+        matchExpressions:
+          - key: role
+            operator: In
+            values: ["data"]
+
+# -----------------------------------------------------------------------------
+#  Sonde de preparation
+# -----------------------------------------------------------------------------
+#  Un cluster a un seul noeud reste en statut "yellow" et n'atteint JAMAIS
+#  "green" : les replicas de shards ne peuvent pas etre alloues faute d'un
+#  second noeud. La sonde par defaut attend "green" et echouerait donc
+#  indefiniment. On accepte "yellow", qui signifie ici "operationnel, sans
+#  redondance".
+# -----------------------------------------------------------------------------
+clusterHealthCheckParams: "wait_for_status=yellow&timeout=5s"
+
+# Pas d'exposition externe : outil interne, accessible par port-forward.
+ingress:
+  enabled: false
+
+service:
+  type: ClusterIP

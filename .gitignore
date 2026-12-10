@@ -1,0 +1,72 @@
+# ---------------------------------------------------------------------------
+#  Secrets et certificats
+# ---------------------------------------------------------------------------
+#  Rien de sensible ne doit entrer dans le depot. Les certificats sont generes
+#  a la demande par scripts/generate-tls-cert.ps1, qui supprime la cle privee
+#  apres l'avoir deposee dans le cluster.
+*.key
+*.pem
+*.pfx
+*.crt
+!**/ca-public*.crt
+kubeconfig
+*.kubeconfig
+.env
+*.env
+!.env.example
+
+# Values Helm contenant des valeurs reelles (mots de passe, registres prives).
+# Les fichiers de reference values.yaml, values-kind.yaml et values-aks.yaml
+# sont suivis ; les surcharges locales ne le sont pas.
+charts/**/values-local.yaml
+charts/**/values-secret.yaml
+
+# ---------------------------------------------------------------------------
+#  Artefacts de build .NET
+# ---------------------------------------------------------------------------
+[Bb]in/
+[Oo]bj/
+*.user
+*.suo
+*.userprefs
+.vs/
+*.log
+
+# ---------------------------------------------------------------------------
+#  Helm
+# ---------------------------------------------------------------------------
+charts/**/charts/
+charts/**/*.tgz
+charts/**/Chart.lock
+
+# ---------------------------------------------------------------------------
+#  Outils et sorties temporaires
+# ---------------------------------------------------------------------------
+*.tmp
+*.bak
+tmp/
+out/
+
+# Reglages locaux de l'outillage de developpement : propres a un poste, sans
+# interet pour le rendu.
+.claude/
+
+# Supports de presentation : decommenter la ligne suivante pour les garder hors
+# du depot. Le rendu exige les fichiers techniques, le README, le schema
+# d'architecture et AUTHORS.TXT ; un .pptx n'est pas un livrable attendu.
+# *.pptx
+
+# ---------------------------------------------------------------------------
+#  Systeme
+# ---------------------------------------------------------------------------
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---------------------------------------------------------------------------
+#  Exceptions explicites
+# ---------------------------------------------------------------------------
+#  Ces fichiers DOIVENT etre versionnes : ce sont des livrables.
+!docs/architecture.svg
+!docs/architecture.png
+!infra/logging/kibana-saved-objects.ndjson

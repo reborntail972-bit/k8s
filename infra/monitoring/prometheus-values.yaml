@@ -1,0 +1,216 @@
+﻿# =============================================================================
+#  Valeurs Helm pour la pile Prometheus
+# =============================================================================
+#
+#  Chart : prometheus-community/prometheus
+#
+#  Installation :
+#    helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+#    helm repo update
+#    helm upgrade --install prometheus prometheus-community/prometheus \
+#      --namespace monitoring --create-namespace \
+#      -f infra/monitoring/prometheus-values.yaml
+#
+#  Couverture des exigences de l'enonce :
+#
+#    "les mesures par metrique"
+#        -> serveur Prometheus, qui collecte et stocke les series temporelles
+#
+#    "les metriques de l'etat du cluster"
+#        -> kube-state-metrics : etat des objets Kubernetes (nombre de replicas
+#           souhaites/disponibles, redemarrages de conteneurs, pods Pending,
+#           etat des Deployments, des PVC...). A ne pas confondre avec
+#           metrics-server, qui ne fournit QUE la consommation CPU/memoire.
+#
+#    "les metriques de ressources des noeuds et des pods"
+#        -> node-exporter (DaemonSet) pour les noeuds : CPU, memoire, disque,
+#           reseau, systeme de fichiers
+#        -> cAdvisor, integre au kubelet, pour les conteneurs. Il est collecte
+#           par le job kubernetes-nodes-cadvisor ci-dessous.
+#
+#    "les metriques de travail du plan de controle"
+#        -> jobs de collecte de l'apiserver, de kube-scheduler,
+#           kube-controller-manager et etcd (voir extraScrapeConfigs).
+#
+#  Grafana : installe EN COMPLEMENT, pas en remplacement.
+#
+#  L'enonce demande que les donnees soient affichees "dans un Prometheus" :
+#  cette exigence est satisfaite par le serveur Prometheus seul, qui reste la
+#  source de verite du projet (collecte, stockage, requetes PromQL, cibles).
+#  Grafana n'en est qu'une facade de lecture, utile parce que l'interface de
+#  Prometheus n'affiche qu'une requete a la fois : voir
+#  infra/monitoring/grafana-values.yaml et le tableau de bord versionne
+#  infra/monitoring/grafana-dashboard-dotnetgigs.json.
+#
+#  Sur une machine contrainte, scripts/deploy-observability.ps1 -SkipGrafana
+#  installe Prometheus seul : l'exigence reste couverte, et cela economise
+#  environ 300 Mio de memoire.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+#  Serveur Prometheus
+# -----------------------------------------------------------------------------
+server:
+  # Instance unique : suffisant pour le projet. En production on utiliserait
+  # deux instances ou Thanos pour la haute disponibilite.
+  replicaCount: 1
+
+  # 12 h de retention : largement assez pour une soutenance, et cela limite la
+  # taille du volume sur un cluster local.
+  retention: 12h
+
+  resources:
+    requests:
+      cpu: 150m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1536Mi
+
+  persistentVolume:
+    enabled: true
+    size: 8Gi
+    # Vide = StorageClass par defaut (standard sur kind, managed-csi sur AKS).
+    storageClass: ""
+
+  # Placement sur le noeud "data", avec les autres composants de supervision et
+  # de stockage, afin de laisser les noeuds applicatifs aux microservices.
+  affinity:
+    nodeAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 40
+          preference:
+            matchExpressions:
+              - key: role
+                operator: In
+                values: ["data"]
+
+  # Le control-plane est "taint" NoSchedule : sans cette tolerance, Prometheus
+  # ne pourrait pas y etre planifie. On la declare pour garder une solution de
+  # repli si les workers saturent.
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+
+  service:
+    type: ClusterIP
+
+  # Acces a l'interface web :
+  #   kubectl -n monitoring port-forward svc/prometheus-server 9090:80
+  # Pas d'Ingress : l'enonce impose que seules les applications ayant besoin
+  # d'etre appelees de l'exterieur soient exposees. Prometheus est un outil
+  # interne, il reste donc joignable uniquement via port-forward.
+  ingress:
+    enabled: false
+
+# -----------------------------------------------------------------------------
+#  kube-state-metrics : metriques d'ETAT du cluster
+# -----------------------------------------------------------------------------
+kube-state-metrics:
+  enabled: true
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+# -----------------------------------------------------------------------------
+#  node-exporter : metriques de RESSOURCES des noeuds
+# -----------------------------------------------------------------------------
+prometheus-node-exporter:
+  enabled: true
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+  # DaemonSet : une instance par noeud, control-plane compris, d'ou la
+  # tolerance.
+  tolerations:
+    - operator: Exists
+
+# -----------------------------------------------------------------------------
+#  Composants desactives
+# -----------------------------------------------------------------------------
+# Alertmanager : l'enonce ne demande pas de systeme d'alerte, et il consomme de
+# la memoire sur un cluster local contraint. L'activer est une simple bascule.
+alertmanager:
+  enabled: false
+
+# Pushgateway : utile uniquement pour des taches par lots de courte duree, qui
+# n'existent pas dans ce projet.
+prometheus-pushgateway:
+  enabled: false
+
+# -----------------------------------------------------------------------------
+#  Collecte du plan de controle
+# -----------------------------------------------------------------------------
+#  Le chart collecte deja par defaut : l'apiserver, les noeuds (kubelet),
+#  cAdvisor, les endpoints de services annotes et les pods annotes.
+#
+#  On ajoute ici les composants du plan de controle qui ne sont pas couverts par
+#  defaut. Sur kind, ils ecoutent sur le noeud control-plane et ne sont pas
+#  exposes par un Service : la collecte se fait donc en visant directement le
+#  noeud, ce qui explique l'usage de kubernetes_sd_configs en role "node".
+#
+#  Note importante : sur un cluster MANAGE comme AKS, le plan de controle est
+#  opere par Azure et n'est PAS accessible. Ces trois jobs resteront donc en
+#  echec sur AKS, ce qui est normal et attendu : Azure expose ces metriques via
+#  Azure Monitor. Ils sont conserves ici car l'enonce demande explicitement les
+#  "metriques de travail du plan de controle", demontrables sur le cluster local.
+# -----------------------------------------------------------------------------
+extraScrapeConfigs: |
+  - job_name: kube-scheduler
+    scheme: https
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      insecure_skip_verify: true
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    kubernetes_sd_configs:
+      - role: node
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_node_labelpresent_node_role_kubernetes_io_control_plane]
+        action: keep
+        regex: "true"
+      - source_labels: [__address__]
+        action: replace
+        target_label: __address__
+        regex: ([^:]+)(?::\d+)?
+        replacement: $1:10259
+
+  - job_name: kube-controller-manager
+    scheme: https
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      insecure_skip_verify: true
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    kubernetes_sd_configs:
+      - role: node
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_node_labelpresent_node_role_kubernetes_io_control_plane]
+        action: keep
+        regex: "true"
+      - source_labels: [__address__]
+        action: replace
+        target_label: __address__
+        regex: ([^:]+)(?::\d+)?
+        replacement: $1:10257
+
+  - job_name: etcd
+    scheme: http
+    kubernetes_sd_configs:
+      - role: node
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_node_labelpresent_node_role_kubernetes_io_control_plane]
+        action: keep
+        regex: "true"
+      - source_labels: [__address__]
+        action: replace
+        target_label: __address__
+        regex: ([^:]+)(?::\d+)?
+        replacement: $1:2381

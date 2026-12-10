@@ -1,0 +1,27 @@
+apiVersion: v2
+name: dotnetgigs
+description: >-
+  Deploiement complet de la plateforme DotNetGigs : application web MVC,
+  trois microservices REST (jobs, applicants, identity), base SQL Server,
+  cache Redis et bus de messages RabbitMQ.
+type: application
+
+# version        : version du chart (incrementee a chaque modification du chart)
+# appVersion     : version des applications embarquees
+version: 1.0.0
+appVersion: "1.0.0"
+
+keywords:
+  - dotnetgigs
+  - microservices
+  - aspnetcore
+
+maintainers:
+  - name: DHOLKAWALA Murtaza
+  - name: MEGNI SOLEFACK Jessie
+  - name: BORICAUD Anthony
+  - name: DEUMAGAM HAPPI Daniele
+
+# Le chart ne contient volontairement AUCUN controleur d'ingress (exigence de
+# l'enonce) : il cree uniquement la ressource Ingress. Le controleur
+# (ingress-nginx) est un prerequis du cluster, installe separement.

@@ -1,0 +1,14 @@
+# Les scripts shell sont executes dans des conteneurs Linux : ils doivent
+# impérativement garder des fins de ligne LF. Avec des CRLF, bash echoue avec
+# un message trompeur du type "no such file or directory".
+*.sh text eol=lf
+entrypoint.sh text eol=lf
+
+# Manifestes et charts : LF egalement, pour eviter tout faux diff entre postes.
+*.yaml text eol=lf
+*.yml text eol=lf
+*.tpl text eol=lf
+Dockerfile text eol=lf
+
+# Scripts PowerShell : CRLF, convention Windows.
+*.ps1 text eol=crlf

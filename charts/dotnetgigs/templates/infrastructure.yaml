@@ -1,0 +1,175 @@
+{{/*
+=============================================================================
+  Composants avec etat : un StatefulSet + un Service par entree de
+  .Values.infrastructure
+=============================================================================
+
+Pourquoi des StatefulSet et non des Deployment ?
+
+  - Identite reseau stable : chaque pod garde le meme nom (sql-data-0), ce qui
+    compte pour une base de donnees.
+  - volumeClaimTemplates : chaque pod obtient son propre PersistentVolumeClaim,
+    conserve au fil des redemarrages. Avec un Deployment, les donnees de
+    SQL Server et de Redis seraient perdues a chaque recreation de pod.
+  - Ordre de demarrage et d'arret maitrise, et jamais deux pods ecrivant
+    simultanement sur le meme volume.
+
+Le Service associe est "headless" (clusterIP: None) pour SQL Server et Redis :
+la resolution DNS renvoie directement l'adresse du pod, sans passer par
+l'equilibrage de charge kube-proxy. Pour une base de donnees a instance unique,
+c'est le comportement souhaite.
+*/}}
+{{- $root := . -}}
+{{- $secretName := .Values.secrets.sqlSecretName | default "dotnetgigs-sql" -}}
+
+{{- range $name, $c := .Values.infrastructure }}
+{{- if $c.enabled }}
+{{- $tier := ternary "messaging" "data" (eq $name "rabbitmq") }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" $name "tier" $tier) | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  # Instance unique : ni SQL Server Developer ni cette configuration de Redis
+  # ou de RabbitMQ ne sont prevus pour fonctionner en cluster multi-instances.
+  # Mettre replicas > 1 ici corromprait les donnees.
+  replicas: 1
+  revisionHistoryLimit: 3
+
+  selector:
+    matchLabels:
+      {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" $name) | nindent 6 }}
+
+  template:
+    metadata:
+      labels:
+        {{- include "dotnetgigs.labels" (dict "ctx" $root "component" $name "tier" $tier) | nindent 8 }}
+    spec:
+      {{- with $root.Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ $root.Values.terminationGracePeriodSeconds | default 30 }}
+
+      {{- with $c.podSecurityContext }}
+      # Contexte de securite au niveau du POD. fsGroup est la cle : le kubelet
+      # applique ce groupe au volume persistant avant le demarrage du
+      # conteneur, ce qui evite a l'application d'avoir a chowner elle-meme son
+      # repertoire de donnees (impossible sans CAP_CHOWN).
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+
+      affinity:
+        {{- include "dotnetgigs.affinity" (dict "ctx" $root "component" $c "name" $name) | nindent 8 }}
+
+      containers:
+        - name: {{ $name }}
+          image: {{ include "dotnetgigs.image" (dict "ctx" $root "image" $c.image "public" $c.publicImage) }}
+          imagePullPolicy: {{ $root.Values.global.imagePullPolicy | default "IfNotPresent" }}
+
+          {{- with $c.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+
+          ports:
+            - name: {{ ternary "amqp" "db" (eq $name "rabbitmq") }}
+              containerPort: {{ $c.containerPort }}
+              protocol: TCP
+            {{- if and (eq $name "rabbitmq") $c.service.managementPort }}
+            - name: management
+              containerPort: {{ $c.service.managementPort }}
+              protocol: TCP
+            {{- end }}
+
+          securityContext:
+            {{- include "dotnetgigs.containerSecurityContext" $root | nindent 12 }}
+
+          env:
+            {{- with $c.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if eq $name "sql-data" }}
+            # Le mot de passe sa vient du Secret et n'est plus code en dur dans
+            # l'image (cf. appscore/Database/Dockerfile).
+            - name: SA_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: sa-password
+            {{- end }}
+
+          resources:
+            {{- toYaml $c.resources | nindent 12 }}
+
+          {{- with $c.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $c.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $c.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+
+          {{- if $c.persistence.enabled }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ $c.persistence.mountPath }}
+          {{- end }}
+
+  {{- if $c.persistence.enabled }}
+  # Volume physique dedie, conserve independamment du cycle de vie du pod.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "dotnetgigs.labels" (dict "ctx" $root "component" $name "tier" $tier) | nindent 10 }}
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- if $c.persistence.storageClass }}
+        storageClassName: {{ $c.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $c.persistence.size }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" $name "tier" $tier) | nindent 4 }}
+spec:
+  type: ClusterIP
+  {{- if ne $name "rabbitmq" }}
+  # Service headless : DNS -> IP du pod, sans equilibrage de charge.
+  clusterIP: None
+  {{- end }}
+  selector:
+    {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" $name) | nindent 4 }}
+  ports:
+    - name: {{ ternary "amqp" "db" (eq $name "rabbitmq") }}
+      port: {{ $c.service.port }}
+      targetPort: {{ ternary "amqp" "db" (eq $name "rabbitmq") }}
+      protocol: TCP
+    {{- if and (eq $name "rabbitmq") $c.service.managementPort }}
+    - name: management
+      port: {{ $c.service.managementPort }}
+      targetPort: management
+      protocol: TCP
+    {{- end }}
+{{- end }}
+{{- end }}

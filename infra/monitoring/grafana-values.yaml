@@ -1,0 +1,213 @@
+# =============================================================================
+#  Valeurs Helm pour Grafana
+# =============================================================================
+#
+#  Chart : grafana-community/grafana  (version 15.0.0, Grafana 13.4.0)
+#
+#  ATTENTION au depot : le chart historique "grafana/grafana"
+#  (https://grafana.github.io/helm-charts) est marque DEPRECATED depuis sa
+#  version 10.5.x. Le chart maintenu est desormais publie par la communaute :
+#      helm repo add grafana-community https://grafana-community.github.io/helm-charts
+#
+#  Installation :
+#    helm repo add grafana-community https://grafana-community.github.io/helm-charts
+#    helm repo update
+#    kubectl -n monitoring create configmap grafana-dashboard-dotnetgigs \
+#      --from-file=dotnetgigs.json=infra/monitoring/grafana-dashboard-dotnetgigs.json
+#    kubectl -n monitoring label configmap grafana-dashboard-dotnetgigs grafana_dashboard=1
+#    helm upgrade --install grafana grafana-community/grafana \
+#      --namespace monitoring -f infra/monitoring/grafana-values.yaml
+#
+#  (le script scripts/deploy-observability.ps1 fait tout cela en une commande)
+#
+#  Pourquoi Grafana en plus de Prometheus ?
+#  ----------------------------------------
+#  L'enonce demande que les donnees soient affichees "dans un Prometheus", ce qui
+#  est satisfait par le serveur Prometheus seul. Grafana n'est donc pas une
+#  exigence, mais un complement : l'interface de Prometheus affiche une requete a
+#  la fois, alors qu'un tableau de bord Grafana montre d'un seul coup l'etat de
+#  la plateforme (CPU, memoire, redemarrages, HPA, noeuds, plan de controle).
+#  Pour une soutenance de 20 minutes, c'est la difference entre taper sept
+#  requetes PromQL et ouvrir un onglet.
+#
+#  Prometheus reste la source de verite : Grafana n'est qu'une facade de lecture,
+#  declaree ici comme source de donnees unique et non modifiable.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+#  Instance
+# -----------------------------------------------------------------------------
+replicas: 1
+
+# Identifiants d'administration.
+#
+# Mot de passe de laboratoire, volontairement simple et assume comme tel : ce
+# Grafana n'est joignable que par "kubectl port-forward", jamais depuis
+# l'exterieur du cluster (aucun Ingress, Service en ClusterIP).
+# Pour un vrai deploiement :
+#   - soit  --set adminPassword=<mot de passe fort>  a l'installation,
+#   - soit  admin.existingSecret=<nom du Secret>  pour ne rien ecrire ici.
+adminUser: admin
+adminPassword: "dotnetgigs"
+
+# PAS de volume persistant, et c'est un choix.
+#
+# Les tableaux de bord et la source de donnees sont provisionnes au demarrage
+# depuis le depot Git (voir "datasources" et "sidecar.dashboards" plus bas).
+# Un Grafana sans etat se reconstruit donc a l'identique sur un cluster vierge :
+# c'est la meme logique que le chart Helm de l'application. La contrepartie
+# assumee : un tableau de bord cree a la main dans l'interface est perdu au
+# redemarrage du pod. Pour le conserver, il faut l'exporter en JSON et le
+# versionner dans infra/monitoring/, ce qui est precisement le comportement
+# souhaite.
+persistence:
+  enabled: false
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 160Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# Placement sur le noeud "data", avec Prometheus et la pile de logs, afin de
+# laisser les noeuds applicatifs aux microservices.
+affinity:
+  nodeAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 40
+        preference:
+          matchExpressions:
+            - key: role
+              operator: In
+              values: ["data"]
+
+tolerations:
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+
+# -----------------------------------------------------------------------------
+#  Exposition : interne uniquement
+# -----------------------------------------------------------------------------
+#  Acces :  kubectl -n monitoring port-forward svc/grafana 3000:80
+#
+#  Pas d'Ingress, conformement a l'enonce : seules les applications ayant besoin
+#  d'etre appelees de l'exterieur sont exposees. Grafana est un outil interne.
+service:
+  enabled: true
+  type: ClusterIP
+  port: 80
+  targetPort: 3000
+
+ingress:
+  enabled: false
+
+# -----------------------------------------------------------------------------
+#  Source de donnees : Prometheus
+# -----------------------------------------------------------------------------
+#  Provisionnee au demarrage, donc aucune configuration manuelle a refaire sur
+#  un nouveau cluster.
+#
+#  L'URL est le nom DNS du Service du chart Prometheus, dans le meme namespace :
+#  release "prometheus" + composant "server" => Service "prometheus-server",
+#  port 80. Le nom complet est utilise pour rester explicite.
+#
+#  editable: false  => la source de donnees ne peut pas etre modifiee depuis
+#  l'interface, ce qui evite qu'une manipulation en direct casse les tableaux de
+#  bord pendant la demonstration.
+datasources:
+  datasources.yaml:
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        uid: prometheus          # reference par les panneaux du tableau de bord
+        type: prometheus
+        access: proxy
+        url: http://prometheus-server.monitoring.svc.cluster.local
+        isDefault: true
+        editable: false
+        jsonData:
+          # Doit correspondre au scrape_interval du serveur Prometheus (1 min
+          # par defaut dans le chart) : sinon les fonctions rate() sur de
+          # courtes fenetres renvoient des trous.
+          timeInterval: "1m"
+          httpMethod: POST
+
+# -----------------------------------------------------------------------------
+#  Tableaux de bord : charges depuis des ConfigMap etiquetees
+# -----------------------------------------------------------------------------
+#  Le conteneur annexe (sidecar) surveille les ConfigMap du namespace portant
+#  l'etiquette grafana_dashboard=1 et depose leur contenu dans Grafana, sans
+#  redemarrage.
+#
+#  Le JSON du tableau de bord est versionne dans le depot
+#  (infra/monitoring/grafana-dashboard-dotnetgigs.json) et transforme en
+#  ConfigMap par scripts/deploy-observability.ps1. Ajouter un tableau de bord =
+#  ajouter un fichier JSON et une ConfigMap etiquetee.
+sidecar:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 48Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
+  dashboards:
+    enabled: true
+    label: grafana_dashboard
+    labelValue: "1"
+    # Ne cherche que dans son propre namespace : aucun droit a l'echelle du
+    # cluster n'est necessaire (voir rbac.namespaced ci-dessous).
+    searchNamespace: monitoring
+    folder: /tmp/dashboards
+    resource: configmap
+    watchMethod: WATCH
+  # La source de donnees est provisionnee par "datasources" ci-dessus : pas
+  # besoin d'un second sidecar pour la surveiller.
+  datasources:
+    enabled: false
+
+# -----------------------------------------------------------------------------
+#  Droits : limites au namespace
+# -----------------------------------------------------------------------------
+#  Le sidecar a besoin de lire les ConfigMap de "monitoring", et rien d'autre.
+#  namespaced: true fait creer un Role + RoleBinding au lieu d'un ClusterRole,
+#  dans le meme esprit de moindre privilege que le RBAC de l'application
+#  (charts/dotnetgigs/templates/rbac-identity.yaml).
+rbac:
+  create: true
+  namespaced: true
+
+serviceAccount:
+  create: true
+
+# Pas de pod de test Helm : il reste en Completed/Error dans le namespace sans
+# rien apporter au projet.
+testFramework:
+  enabled: false
+
+# -----------------------------------------------------------------------------
+#  Configuration de Grafana
+# -----------------------------------------------------------------------------
+grafana.ini:
+  analytics:
+    # Aucune telemetrie ni verification de mise a jour : le cluster local n'a
+    # pas forcement d'acces sortant, et une verification en echec allonge le
+    # demarrage.
+    reporting_enabled: false
+    check_for_updates: false
+  log:
+    mode: console
+    level: info
+  users:
+    # Un visiteur ne doit pas pouvoir creer d'organisation ni s'inscrire.
+    allow_sign_up: false
+    allow_org_create: false
+  auth.anonymous:
+    # Authentification requise, meme pour un outil interne.
+    enabled: false
+  dashboards:
+    # Tableau de bord affiche a l'ouverture : celui du projet.
+    default_home_dashboard_path: /tmp/dashboards/dotnetgigs.json

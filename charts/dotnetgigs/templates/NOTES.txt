@@ -1,0 +1,85 @@
+
+  DotNetGigs {{ .Chart.AppVersion }} deploye dans le namespace "{{ .Release.Namespace }}"
+  (release : {{ .Release.Name }}, chart : {{ include "dotnetgigs.chart" . }})
+
+=============================================================================
+ 1. Suivre le demarrage
+=============================================================================
+
+  kubectl -n {{ .Release.Namespace }} get pods -w
+
+  Le premier demarrage prend plusieurs minutes : SQL Server doit creer les deux
+  bases avant que jobs-api et applicants-api passent Ready (leurs sondes de
+  demarrage interrogent reellement la base).
+
+  Etat des sondes et des ressources, service par service :
+
+  kubectl -n {{ .Release.Namespace }} get pods -o wide -L app.kubernetes.io/component,dotnetgigs.io/tier
+
+=============================================================================
+ 2. Acceder a l'application
+=============================================================================
+{{- if .Values.ingress.enabled }}
+
+  URL : https://{{ .Values.ingress.host }}{{ if ne .Values.ingress.host "dotnetgigs.localhost" }}{{ else }}:8443{{ end }}
+
+  Le certificat etant auto-signe, le navigateur affiche un avertissement : c'est
+  attendu. Toute requete en HTTP est redirigee en 308 vers HTTPS.
+{{- if contains "localhost" .Values.ingress.host }}
+
+  Sur le cluster kind local, les ports 80/443 du cluster sont publies sur
+  8000/8443 de la machine hote. Verification en ligne de commande :
+
+    curl.exe -k https://{{ .Values.ingress.host }}:8443/
+    curl.exe -k -I http://{{ .Values.ingress.host }}:8000/     # doit renvoyer 308
+{{- end }}
+{{- else }}
+
+  L'Ingress est desactive. Acces temporaire par redirection de port :
+
+    kubectl -n {{ .Release.Namespace }} port-forward svc/web 8080:80
+    # puis http://localhost:8080
+{{- end }}
+
+=============================================================================
+ 3. Verifier l'autoscaling
+=============================================================================
+{{- $hpaFound := false }}
+{{- range $name, $c := .Values.microservices }}
+{{- if and $c.enabled $c.hpa $c.hpa.enabled }}
+{{- $hpaFound = true }}
+  - {{ $name }} : de {{ $c.hpa.minReplicas }} a {{ $c.hpa.maxReplicas }} replicas, cible {{ $c.hpa.targetCPUUtilizationPercentage }} % de CPU
+{{- end }}
+{{- end }}
+{{- if $hpaFound }}
+
+  kubectl -n {{ .Release.Namespace }} get hpa -w
+
+  Si la colonne TARGETS affiche <unknown>, metrics-server est absent ou mal
+  configure (sur kind, l'option --kubelet-insecure-tls est indispensable).
+
+  Generation de charge : voir scripts/load-test.ps1
+{{- else }}
+
+  Aucun HPA active dans ces values.
+{{- end }}
+
+=============================================================================
+ 4. Points de controle rapides
+=============================================================================
+
+  # Les regles d'affinite ont-elles bien co-localise les pods ?
+  kubectl -n {{ .Release.Namespace }} get pods -o custom-columns=POD:.metadata.name,NOEUD:.spec.nodeName --sort-by=.spec.nodeName
+
+  # Consommation reelle face aux requetes/limites declarees
+  kubectl -n {{ .Release.Namespace }} top pods
+
+  # Le cloisonnement reseau est-il actif ?
+  kubectl -n {{ .Release.Namespace }} get networkpolicies
+{{- if .Values.networkPolicies.enabled }}
+
+  # Doit ECHOUER (web n'a pas le droit de joindre la base) :
+  kubectl -n {{ .Release.Namespace }} exec deploy/web -- timeout 5 bash -c "</dev/tcp/sql-data/1433" ; echo "code retour : $?"
+{{- end }}
+
+=============================================================================

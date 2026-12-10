@@ -1,0 +1,143 @@
+# Environnement de developpement local (hors Kubernetes).
+#
+# Sert de reference pour les liaisons entre services et les variables
+# d'environnement. Le deploiement reel se fait avec le chart Helm
+# (voir charts/dotnetgigs et le README a la racine du depot).
+#
+# Demarrage :  docker compose up -d
+# Arret    :  docker compose down
+
+services:
+  # ----------------------------------------------------------------- user.data
+  # Redis : stocke les utilisateurs de identity.api.
+  user.data:
+    image: redis:7-alpine
+    container_name: user.data
+    ports:
+      - 6379:6379
+    restart: always
+
+  # ------------------------------------------------------------------ rabbitmq
+  # Bus de messages entre jobs.api et applicants.api (MassTransit).
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: rabbitmq
+    ports:
+      - 15672:15672   # console de management
+      - 5672:5672     # AMQP
+    restart: always
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # ------------------------------------------------------------------ sql.data
+  sql.data:
+    image: sql.data
+    build:
+      context: ./Database
+      dockerfile: Dockerfile
+    container_name: sql.data
+    environment:
+      # Le mot de passe n'est plus code en dur dans l'image : il est injecte ici
+      # en local, et par un Secret Kubernetes en production.
+      - SA_PASSWORD=${SA_PASSWORD:-Pass@word}
+    ports:
+      - 1433:1433
+    restart: always
+    healthcheck:
+      # Devient "healthy" seulement quand les DEUX bases ont ete creees par le
+      # script de seed : les API ne demarrent donc pas sur une base absente.
+      test:
+        - CMD-SHELL
+        - >-
+          /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$$SA_PASSWORD" -h -1 -W
+          -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases WHERE name IN ('dotnetgigs.applicants','dotnetgigs.jobs')"
+          | tr -d '[:space:]' | grep -q '^2$$'
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 40s
+
+  # ------------------------------------------------------------ applicants.api
+  applicants.api:
+    image: applicants.api
+    build:
+      context: ./
+      dockerfile: Services/Applicants.Api/Dockerfile
+    container_name: applicants.api
+    environment:
+      - ConnectionString=Server=sql.data;User=sa;Password=${SA_PASSWORD:-Pass@word};Database=dotnetgigs.applicants;
+      - HostRabbitmq=rabbitmq
+    ports:
+      - 8081:80
+    depends_on:
+      sql.data:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: always
+
+  # ------------------------------------------------------------------ jobs.api
+  jobs.api:
+    image: jobs.api
+    build:
+      context: ./
+      dockerfile: Services/Jobs.Api/Dockerfile
+    container_name: jobs.api
+    environment:
+      - ConnectionString=Server=sql.data;User=sa;Password=${SA_PASSWORD:-Pass@word};Database=dotnetgigs.jobs;
+      - HostRabbitmq=rabbitmq
+    ports:
+      - 8083:80
+    depends_on:
+      sql.data:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: always
+
+  # -------------------------------------------------------------- identity.api
+  identity.api:
+    image: identity.api
+    build:
+      context: ./
+      dockerfile: Services/Identity.Api/Dockerfile
+    container_name: identity.api
+    environment:
+      - RedisHost=user.data:6379
+      - HostRabbitmq=rabbitmq
+    ports:
+      - 8084:80
+    depends_on:
+      user.data:
+        condition: service_started
+      rabbitmq:
+        # identity.api ouvre sa connexion RabbitMQ des Startup.Configure et
+        # CRASHE si le broker n'est pas joignable. Sans cette condition et sans
+        # "restart: always", le conteneur reste a terre (c'etait le cas dans la
+        # version d'origine du compose).
+        condition: service_healthy
+    restart: always
+
+  # ----------------------------------------------------------------------- web
+  webmvc:
+    image: web
+    build:
+      context: ./
+      dockerfile: Web/Dockerfile
+    container_name: web
+    environment:
+      # Le double underscore correspond a l'imbrication de appsettings.json :
+      # ApiSettings:IdentityApiUrl -> ApiSettings__IdentityApiUrl
+      - ApiSettings__IdentityApiUrl=http://identity.api
+      - ApiSettings__JobsApiUrl=http://jobs.api
+    ports:
+      - 8080:80
+    depends_on:
+      - applicants.api
+      - identity.api
+      - jobs.api
+    restart: always

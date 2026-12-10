@@ -1,0 +1,26 @@
+# Patch requis pour faire fonctionner metrics-server sur kind (et minikube).
+#
+# Par defaut metrics-server verifie le certificat TLS servi par le kubelet de
+# chaque noeud. Sur kind ces certificats sont auto-signes par noeud et ne sont
+# pas emis par la CA du cluster : le scrape echoue, metrics-server ne devient
+# jamais Ready, et le HPA reste en <unknown>.
+#
+# --kubelet-insecure-tls desactive cette verification. C'est acceptable sur un
+# cluster de developpement local ; sur AKS metrics-server est deja installe et
+# correctement configure par Azure, ce patch ne doit PAS y etre applique.
+#
+# Application :
+#   kubectl -n kube-system patch deployment metrics-server \
+#     --patch-file infra/bootstrap/metrics-server-kind-patch.yaml
+spec:
+  template:
+    spec:
+      containers:
+        - name: metrics-server
+          args:
+            - --cert-dir=/tmp
+            - --secure-port=10250
+            - --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname
+            - --kubelet-use-node-status-port
+            - --metric-resolution=15s
+            - --kubelet-insecure-tls

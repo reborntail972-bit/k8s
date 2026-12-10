@@ -1,0 +1,90 @@
+PROJET CONTENEURISATION ET ORCHESTRATION - DotNetGigs
+Groupe : (nom de groupe a renseigner)
+Section : (section a renseigner)
+
+
+MEMBRES DU GROUPE
+=================
+
+DHOLKAWALA Murtaza
+MEGNI SOLEFACK Jessie
+BORICAUD Anthony
+DEUMAGAM HAPPI Daniele
+
+
+RESPONSABILITES EFFECTIVES
+==========================
+
+!!! A COMPLETER PAR LE GROUPE AVANT LE RENDU !!!
+
+L'enonce exige que ce fichier liste "les responsabilites effectives de chacun
+dans le groupe", et que chaque membre consacre au moins 50 % de son travail a
+des taches techniques.
+
+La repartition ci-dessous est une PROPOSITION etablie a partir des lots de
+travail reellement presents dans le depot. Elle doit etre relue, corrigee et
+validee par le groupe pour refleter qui a fait quoi.
+
+
+--- DHOLKAWALA Murtaza -------------------------------------------------------
+
+Technique :
+  - Conteneurisation : Dockerfile des cinq images, verification des builds
+  - Parametrage de l'image SQL Server : externalisation du mot de passe,
+    attente active du moteur, idempotence du script de seed
+  - Depot d'images prive : envoi des images, secret de tirage
+  - Scripts build-images.ps1, push-images.ps1, create-pull-secret.ps1
+
+Documentation :
+  - Sections "Construire les images" du README
+
+
+--- MEGNI SOLEFACK Jessie ----------------------------------------------------
+
+Technique :
+  - Chart Helm : Deployments, StatefulSets, Services, volumes persistants
+  - Ressources (demandes et limites CPU / memoire / stockage ephemere)
+  - Regles d'affinite, anti-affinite et PodDisruptionBudget
+  - Sondes de demarrage, de preparation et de vivacite
+  - Values par environnement (kind et AKS)
+
+Documentation :
+  - Sections "Deployer sur un cluster vierge" et "Decisions techniques"
+
+
+--- BORICAUD Anthony ---------------------------------------------------------
+
+Technique :
+  - Cluster kind multi-noeuds, CNI Calico, exposition des metriques du plan
+    de controle
+  - Ingress HTTPS et certificat SSL auto-signe
+  - Securite : NetworkPolicy, ServiceAccount dedie et RBAC restreint,
+    Secrets Kubernetes, contextes de securite des conteneurs
+  - HorizontalPodAutoscaler et demonstration de montee en charge
+  - Scripts bootstrap-cluster.ps1, generate-tls-cert.ps1, load-test.ps1
+
+Documentation :
+  - Sections "Acceder aux applications" et "Verifier l'etat du cluster"
+
+
+--- DEUMAGAM HAPPI Daniele ---------------------------------------------------
+
+Technique :
+  - Supervision : Prometheus, kube-state-metrics, node-exporter,
+    metrics-server, collecte des metriques du plan de controle
+  - Journalisation centralisee EFK : Elasticsearch, Fluent Bit, Kibana
+  - Extraction du niveau de log ASP.NET Core dans le pipeline Fluent Bit
+  - Tableau de bord et recherches sauvegardees Kibana
+  - Scripts deploy-observability.ps1, setup-kibana-dashboards.ps1
+
+Documentation :
+  - Sections "Bilan de sante" et "Logs" du README
+  - Schema d'architecture
+
+
+--- TRAVAIL COMMUN -----------------------------------------------------------
+
+  - Analyse du code fourni et cartographie des dependances entre services
+  - Revue croisee des manifestes et du chart Helm
+  - Tests d'integration de bout en bout sur le cluster local
+  - Preparation de la soutenance

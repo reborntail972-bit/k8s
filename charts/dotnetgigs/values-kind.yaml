@@ -1,0 +1,81 @@
+# =============================================================================
+#  Surcharges pour le cluster LOCAL kind (developpement)
+# =============================================================================
+#
+#  Ne contient que les differences avec values.yaml.
+#
+#  helm upgrade --install dotnetgigs charts/dotnetgigs \
+#    --namespace dotnetgigs --create-namespace \
+#    -f charts/dotnetgigs/values-kind.yaml
+# =============================================================================
+
+global:
+  # Registre vide : les images sont injectees directement dans les noeuds du
+  # cluster avec "kind load docker-image", sans passer par un registre.
+  # C'est beaucoup plus rapide en developpement et cela evite d'avoir a
+  # pousser une image a chaque modification de code.
+  imageRegistry: ""
+
+  # IfNotPresent (et non Always) est indispensable : avec Always, le kubelet
+  # tenterait de tirer l'image depuis Docker Hub et echouerait, puisque les
+  # images locales n'y ont jamais ete poussees.
+  imagePullPolicy: IfNotPresent
+
+  # Pas de secret de tirage : aucune image privee n'est tiree depuis un registre.
+  imagePullSecrets: []
+
+commonLabels:
+  dotnetgigs.io/projet: conteneurisation-orchestration
+  dotnetgigs.io/environnement: local-kind
+
+# -----------------------------------------------------------------------------
+#  Stockage
+# -----------------------------------------------------------------------------
+#  kind fournit la StorageClass "standard" (local-path-provisioner), qui cree
+#  les volumes dans un repertoire du noeud. En ReadWriteOnce uniquement, ce qui
+#  suffit a nos StatefulSets a instance unique.
+# -----------------------------------------------------------------------------
+infrastructure:
+  sql-data:
+    persistence:
+      storageClass: "standard"
+  user-data:
+    persistence:
+      storageClass: "standard"
+  rabbitmq:
+    persistence:
+      storageClass: "standard"
+
+# -----------------------------------------------------------------------------
+#  Exposition
+# -----------------------------------------------------------------------------
+ingress:
+  enabled: true
+  className: nginx
+  # *.localhost resout vers 127.0.0.1 sans modifier le fichier hosts.
+  # Les ports 80/443 du cluster sont publies sur 8000/8443 de la machine hote
+  # (voir infra/kind/kind-cluster.yaml), car les ports 80/443 peuvent etre
+  # occupes par le Kubernetes integre de Docker Desktop.
+  host: dotnetgigs.localhost
+  tls:
+    enabled: true
+    secretName: dotnetgigs-tls
+    # Le Secret est cree par scripts/generate-tls-cert.ps1, pas par le chart :
+    # on ne versionne jamais de cle privee dans Git.
+    create: false
+
+# -----------------------------------------------------------------------------
+#  Reseau
+# -----------------------------------------------------------------------------
+#  Les NetworkPolicy ne fonctionnent que parce que le cluster kind du projet est
+#  cree avec disableDefaultCNI + Calico. Avec le CNI par defaut (kindnet), elles
+#  seraient acceptees par l'API mais jamais appliquees, et la demonstration de
+#  cloisonnement serait fausse.
+# -----------------------------------------------------------------------------
+networkPolicies:
+  enabled: true
+  defaultDenyIngress: true
+  ingressControllerNamespace: ingress-nginx
+  monitoringNamespaces:
+    - monitoring
+    - logging

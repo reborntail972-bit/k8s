@@ -1,0 +1,667 @@
+# =============================================================================
+#  Valeurs par defaut du chart dotnetgigs
+# =============================================================================
+#
+#  Ce fichier est la reference : il decrit TOUS les parametres du deploiement.
+#  Les fichiers values-kind.yaml et values-aks.yaml ne contiennent que les
+#  differences propres a chaque environnement.
+#
+#  Deploiement :
+#    helm upgrade --install dotnetgigs charts/dotnetgigs \
+#      --namespace dotnetgigs --create-namespace \
+#      -f charts/dotnetgigs/values-kind.yaml
+# =============================================================================
+
+global:
+  # Registre d'images prive. Vide = images locales (utile avec "kind load").
+  #   Docker Hub : "docker.io/<votre-compte>"
+  #   Azure ACR  : "<votre-registre>.azurecr.io"
+  imageRegistry: ""
+
+  imagePullPolicy: IfNotPresent
+
+  # Secret de type kubernetes.io/dockerconfigjson permettant de tirer les images
+  # depuis le depot prive. Cree par scripts/create-pull-secret.ps1.
+  # Inutile sur AKS si le registre ACR est attache au cluster (--attach-acr).
+  imagePullSecrets: []
+  # - name: dockerhub-dotnetgigs
+
+nameOverride: ""
+
+# Etiquettes ajoutees a toutes les ressources, en plus des etiquettes
+# app.kubernetes.io/* standard.
+commonLabels:
+  dotnetgigs.io/projet: conteneurisation-orchestration
+
+# -----------------------------------------------------------------------------
+#  Journalisation
+# -----------------------------------------------------------------------------
+#  Niveau de log applique a tous les microservices .NET.
+#
+#  Les appsettings.json livres fixent le niveau a "Warning" : les applications
+#  sont alors quasi muettes (quelques lignes au demarrage, puis plus rien), ce
+#  qui rend la pile EFK et les tableaux de bord Kibana impossibles a
+#  demontrer.
+#
+#  En "Information", ASP.NET Core journalise chaque requete HTTP avec son
+#  prefixe de niveau (info:, warn:, fail:...), prefixe que Fluent Bit convertit
+#  en champ "level" interrogeable dans Kibana
+#  (voir infra/logging/fluent-bit-values.yaml).
+#
+#  Pour reduire le volume en production : "Warning".
+logLevel: Information
+
+# Poids des regles d'affinite (voir templates/_helpers.tpl).
+# La co-localisation (colocate) pese plus lourd que la preference de noeud
+# (nodeRole) : rapprocher deux pods qui discutent beaucoup est plus utile que
+# respecter le decoupage apps/data.
+affinityWeights:
+  colocate: 80
+  spread: 50
+  nodeRole: 30
+
+# -----------------------------------------------------------------------------
+#  Secrets
+# -----------------------------------------------------------------------------
+secrets:
+  # Mot de passe du compte sa de SQL Server.
+  # Stocke dans un Secret Kubernetes et injecte :
+  #   - dans sql-data        via la variable SA_PASSWORD
+  #   - dans jobs-api et applicants-api via leur chaine de connexion
+  # En production reelle, on utiliserait un Secret externe (Azure Key Vault +
+  # CSI driver) plutot qu'une valeur dans les values.
+  sqlPassword: "Pass@word"
+
+  # Nom du Secret cree. Laisser vide pour utiliser "dotnetgigs-sql".
+  sqlSecretName: ""
+
+# -----------------------------------------------------------------------------
+#  Microservices sans etat (Deployments)
+# -----------------------------------------------------------------------------
+#  Les cles de cette table donnent directement le nom des Deployments et des
+#  Services, donc les noms DNS internes (http://jobs-api, http://web...).
+# -----------------------------------------------------------------------------
+microservices:
+
+  # --------------------------------------------------------------------- web
+  web:
+    enabled: true
+    image:
+      repository: dotnetgigs/web
+      tag: "1.0.0"
+    replicaCount: 2
+    containerPort: 80
+
+    # Seul composant expose a l'exterieur (via l'Ingress).
+    service:
+      type: ClusterIP
+      port: 80
+
+    # Placement : noeuds applicatifs, co-localise avec les API qu'il appelle,
+    # replicas repartis sur des noeuds differents (HA).
+    nodeRole: apps
+    colocateWith:
+      - jobs-api
+      - applicants-api
+    spreadReplicas: true
+
+    # Ressources imposees par l'enonce.
+    # ATTENTION : une requete CPU de 4m est extremement faible pour une
+    # application ASP.NET Core (qui consomme deja plus que cela au repos). C'est
+    # la valeur demandee par le sujet ; sa consequence directe est que le HPA
+    # base sur le pourcentage CPU devient tres sensible (voir la section hpa).
+    resources:
+      requests:
+        cpu: 4m
+        memory: 900Mi
+        ephemeral-storage: 256Mi
+      limits:
+        cpu: "1"
+        memory: 2000Mi
+        ephemeral-storage: 1Gi
+
+    env:
+      # Surcharge de appsettings.json. Le double underscore represente
+      # l'imbrication : ApiSettings:JobsApiUrl -> ApiSettings__JobsApiUrl.
+      # Les noms pointes de l'enonce (jobs.api) sont impossibles comme noms de
+      # Service Kubernetes : on utilise jobs-api / identity-api.
+      - name: ApiSettings__JobsApiUrl
+        value: "http://jobs-api"
+      - name: ApiSettings__IdentityApiUrl
+        value: "http://identity-api"
+      - name: ASPNETCORE_URLS
+        value: "http://+:80"
+
+    # Sondes. La startupProbe laisse le temps au demarrage (.NET + JIT) sans
+    # obliger a relacher la livenessProbe ensuite.
+    startupProbe:
+      httpGet:
+        path: /
+        port: 80
+      periodSeconds: 5
+      failureThreshold: 30      # 150 s maximum
+    readinessProbe:
+      httpGet:
+        path: /
+        port: 80
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    livenessProbe:
+      # Volontairement un simple test TCP : si la page d'accueil devient lente
+      # a cause d'une API en aval, on ne veut pas tuer un pod web qui, lui, va
+      # parfaitement bien. La readinessProbe suffit a le retirer du Service.
+      tcpSocket:
+        port: 80
+      periodSeconds: 20
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+    # Autoscaling horizontal : DESACTIVE sur web, volontairement.
+    #
+    # Mesure faite sur le cluster : au repos, un pod web consomme ~3m de CPU
+    # pour une requete de 4m, soit deja 75 % d'utilisation. Avec une cible a
+    # 70 %, le HPA de web resterait donc EN PERMANENCE a maxReplicas, sans
+    # aucun rapport avec la charge reelle.
+    #
+    # La cause est la requete CPU de 4m imposee par l'enonce, tres en dessous
+    # de la consommation reelle d'une application ASP.NET Core. Plutot que de
+    # modifier cette valeur imposee, le HPA de demonstration est place sur
+    # jobs-api (requete de 500m, 0 % au repos), qui dispose d'une marge
+    # exploitable et qui est de toute facon sollicite par le trafic traversant
+    # web : la demonstration de montee en charge reste donc de bout en bout.
+    #
+    # Pour l'activer malgre tout :
+    #   --set microservices.web.hpa.enabled=true
+    hpa:
+      enabled: false
+      minReplicas: 2
+      maxReplicas: 6
+      targetCPUUtilizationPercentage: 70
+
+  # ---------------------------------------------------------------- jobs-api
+  jobs-api:
+    enabled: true
+    image:
+      repository: dotnetgigs/jobs-api
+      tag: "1.0.0"
+    replicaCount: 2
+    containerPort: 80
+
+    service:
+      type: ClusterIP
+      port: 80
+
+    nodeRole: apps
+    colocateWith:
+      - sql-data
+    spreadReplicas: true
+
+    resources:
+      requests:
+        cpu: 500m
+        memory: 500Mi
+        ephemeral-storage: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1500Mi
+        ephemeral-storage: 1Gi
+
+    env:
+      - name: HostRabbitmq
+        value: "rabbitmq"
+      - name: ASPNETCORE_URLS
+        value: "http://+:80"
+    # La chaine de connexion contient le mot de passe : elle est construite
+    # dans le template a partir du Secret, et non ecrite ici.
+    useSqlConnectionString: true
+    sqlDatabase: "dotnetgigs.jobs"
+
+    startupProbe:
+      # /api/jobs interroge reellement SQL Server : le pod n'est declare demarre
+      # que lorsque la base est jointe ET seedee. 60 x 5 s = 5 min, de quoi
+      # couvrir le premier demarrage de SQL Server.
+      httpGet:
+        path: /api/jobs
+        port: 80
+      periodSeconds: 5
+      failureThreshold: 60
+    readinessProbe:
+      httpGet:
+        path: /api/jobs
+        port: 80
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+    livenessProbe:
+      tcpSocket:
+        port: 80
+      periodSeconds: 20
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+    # HPA de demonstration (exigence de l'enonce).
+    # jobs-api est le bon candidat : requete CPU de 500m, consommation mesuree
+    # de 2 a 3m au repos (soit 0 %), donc une marge reelle avant declenchement.
+    # Il est appele par web a chaque affichage de la liste des offres : une
+    # montee en charge sur l'URL publique le sollicite directement.
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 5
+      targetCPUUtilizationPercentage: 70
+
+  # ---------------------------------------------------------- applicants-api
+  applicants-api:
+    enabled: true
+    image:
+      repository: dotnetgigs/applicants-api
+      tag: "1.0.0"
+    replicaCount: 1
+    containerPort: 80
+
+    service:
+      type: ClusterIP
+      port: 80
+
+    nodeRole: apps
+    colocateWith:
+      - sql-data
+    spreadReplicas: true
+
+    resources:
+      requests:
+        cpu: 500m
+        memory: 500Mi
+        ephemeral-storage: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1500Mi
+        ephemeral-storage: 1Gi
+
+    env:
+      - name: HostRabbitmq
+        value: "rabbitmq"
+      - name: ASPNETCORE_URLS
+        value: "http://+:80"
+    useSqlConnectionString: true
+    sqlDatabase: "dotnetgigs.applicants"
+
+    startupProbe:
+      httpGet:
+        path: /api/applicants
+        port: 80
+      periodSeconds: 5
+      failureThreshold: 60
+    readinessProbe:
+      httpGet:
+        path: /api/applicants
+        port: 80
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+    livenessProbe:
+      tcpSocket:
+        port: 80
+      periodSeconds: 20
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+    hpa:
+      enabled: false
+      minReplicas: 1
+      maxReplicas: 4
+      targetCPUUtilizationPercentage: 70
+
+  # ------------------------------------------------------------ identity-api
+  identity-api:
+    enabled: true
+    image:
+      repository: dotnetgigs/identity-api
+      tag: "1.0.0"
+    replicaCount: 1
+    containerPort: 80
+
+    service:
+      type: ClusterIP
+      port: 80
+
+    nodeRole: apps
+    colocateWith:
+      - user-data
+    spreadReplicas: true
+
+    # Seul service dote d'un ServiceAccount dedie avec des droits RBAC
+    # restreints (exigence de l'enonce). Voir templates/rbac-identity.yaml.
+    serviceAccount:
+      create: true
+      name: identity-api
+
+    resources:
+      requests:
+        cpu: 500m
+        memory: 500Mi
+        ephemeral-storage: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1500Mi
+        ephemeral-storage: 1Gi
+
+    env:
+      - name: RedisHost
+        value: "user-data:6379"
+      - name: HostRabbitmq
+        value: "rabbitmq"
+      - name: ASPNETCORE_URLS
+        value: "http://+:80"
+
+    startupProbe:
+      # /api/users n'expose pas de GET de collection (404). On interroge donc
+      # applicationcount/<id>, qui renvoie 200 et "0" pour un identifiant
+      # inconnu : la sonde valide ainsi la connexion a Redis sans ecrire.
+      httpGet:
+        path: /api/users/applicationcount/k8s-probe
+        port: 80
+      periodSeconds: 5
+      failureThreshold: 60
+    readinessProbe:
+      httpGet:
+        path: /api/users/applicationcount/k8s-probe
+        port: 80
+      periodSeconds: 15
+      timeoutSeconds: 5
+      failureThreshold: 3
+    livenessProbe:
+      tcpSocket:
+        port: 80
+      periodSeconds: 20
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+    hpa:
+      enabled: false
+
+# -----------------------------------------------------------------------------
+#  Composants avec etat (StatefulSets + volumes persistants)
+# -----------------------------------------------------------------------------
+infrastructure:
+
+  # ----------------------------------------------------------------- sql-data
+  sql-data:
+    enabled: true
+    image:
+      repository: dotnetgigs/sql-data
+      tag: "1.0.0"
+    containerPort: 1433
+
+    service:
+      port: 1433
+
+    nodeRole: data
+
+    # L'image mssql/server:2017 ne contient pas d'utilisateur non privilegie
+    # ("id mssql" -> no such user) : SQL Server y tourne en root. On ne force
+    # donc pas runAsUser ici, mais les capabilities restent toutes retirees.
+    podSecurityContext: {}
+
+    # L'enonce ne fixe pas de ressources pour sql.data. SQL Server 2017 refuse
+    # de demarrer avec moins de 2 Go de memoire : la limite ne peut donc pas
+    # descendre sous cette valeur.
+    resources:
+      requests:
+        cpu: 500m
+        memory: 2Gi
+        ephemeral-storage: 512Mi
+      limits:
+        cpu: "1500m"
+        memory: 3Gi
+        ephemeral-storage: 2Gi
+
+    persistence:
+      enabled: true
+      size: 8Gi
+      storageClass: ""        # "" = StorageClass par defaut du cluster
+      mountPath: /var/opt/mssql
+
+    env:
+      - name: ACCEPT_EULA
+        value: "Y"
+      - name: MSSQL_PID
+        value: "Developer"
+
+    startupProbe:
+      # Le seed (creation des deux bases) prend plusieurs dizaines de secondes.
+      # 60 x 10 s = 10 min de marge au premier demarrage.
+      exec:
+        command:
+          - /bin/bash
+          - -c
+          - >-
+            /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -h -1 -W
+            -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases WHERE name IN ('dotnetgigs.applicants','dotnetgigs.jobs')"
+            | tr -d '[:space:]' | grep -q '^2$'
+      periodSeconds: 10
+      timeoutSeconds: 10
+      failureThreshold: 60
+    readinessProbe:
+      # Meme test : le Service ne route vers SQL Server que lorsque les deux
+      # bases existent reellement, ce qui evite aux API de demarrer sur une
+      # base absente.
+      exec:
+        command:
+          - /bin/bash
+          - -c
+          - >-
+            /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -h -1 -W
+            -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases WHERE name IN ('dotnetgigs.applicants','dotnetgigs.jobs')"
+            | tr -d '[:space:]' | grep -q '^2$'
+      periodSeconds: 20
+      timeoutSeconds: 10
+      failureThreshold: 3
+    livenessProbe:
+      tcpSocket:
+        port: 1433
+      periodSeconds: 30
+      timeoutSeconds: 5
+      failureThreshold: 3
+
+  # ---------------------------------------------------------------- user-data
+  # Redis : stocke les utilisateurs de identity-api.
+  user-data:
+    enabled: true
+    image:
+      repository: redis
+      tag: "7-alpine"
+    # Image publique : on ne la prefixe jamais par le registre prive.
+    publicImage: true
+    containerPort: 6379
+
+    service:
+      port: 6379
+
+    nodeRole: data
+
+    # Execution en non-root (utilisateur "redis" de l'image : uid 999, gid 1000).
+    #
+    # Pourquoi c'est indispensable ici : le conteneur tourne avec toutes les
+    # capabilities retirees (drop ALL), donc sans CAP_CHOWN. Or l'entrypoint de
+    # l'image Redis commence par "chown redis:redis /data" quand il est lance en
+    # root, ce qui echoue avec "Operation not permitted" et fait boucler le pod
+    # en CrashLoopBackOff.
+    #
+    # En demarrant directement sous l'uid 999, cet entrypoint saute le chown
+    # (il ne le fait que si id -u vaut 0), et fsGroup demande au kubelet de
+    # donner le volume au groupe 1000 AVANT le demarrage du conteneur : les
+    # droits sont donc corrects sans qu'aucun chown ne soit necessaire.
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 999
+      runAsGroup: 1000
+      fsGroup: 1000
+
+    resources:
+      requests:
+        cpu: 4m
+        memory: 500Mi
+        ephemeral-storage: 128Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
+        ephemeral-storage: 512Mi
+
+    persistence:
+      enabled: true
+      size: 2Gi
+      storageClass: ""
+      mountPath: /data
+
+    args:
+      - redis-server
+      - --appendonly
+      - "yes"
+
+    readinessProbe:
+      exec:
+        command: ["redis-cli", "ping"]
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    livenessProbe:
+      exec:
+        command: ["redis-cli", "ping"]
+      periodSeconds: 20
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+  # ----------------------------------------------------------------- rabbitmq
+  rabbitmq:
+    enabled: true
+    image:
+      repository: rabbitmq
+      tag: "3-management"
+    publicImage: true
+    containerPort: 5672
+
+    service:
+      port: 5672
+      managementPort: 15672
+
+    nodeRole: data
+
+    # Meme raison que pour Redis : l'entrypoint de l'image RabbitMQ chowne
+    # /var/lib/rabbitmq quand il tourne en root, ce qui est impossible sans
+    # CAP_CHOWN. L'utilisateur "rabbitmq" de l'image porte l'uid 999 et le
+    # gid 999 (different de Redis, dont le gid est 1000).
+    podSecurityContext:
+      runAsNonRoot: true
+      runAsUser: 999
+      runAsGroup: 999
+      fsGroup: 999
+
+    resources:
+      requests:
+        cpu: 100m
+        memory: 300Mi
+        ephemeral-storage: 128Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
+        ephemeral-storage: 512Mi
+
+    persistence:
+      enabled: true
+      size: 2Gi
+      storageClass: ""
+      mountPath: /var/lib/rabbitmq
+
+    startupProbe:
+      exec:
+        command: ["rabbitmq-diagnostics", "-q", "ping"]
+      periodSeconds: 10
+      timeoutSeconds: 10
+      failureThreshold: 30
+    readinessProbe:
+      # check_port_connectivity verifie que le listener AMQP accepte vraiment
+      # des connexions, ce qu'un simple "ping" ne garantit pas. C'est important
+      # ici : identity-api crashe si AMQP n'est pas joignable a son demarrage.
+      exec:
+        command: ["rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      periodSeconds: 15
+      timeoutSeconds: 10
+      failureThreshold: 3
+    livenessProbe:
+      exec:
+        command: ["rabbitmq-diagnostics", "-q", "ping"]
+      periodSeconds: 30
+      timeoutSeconds: 10
+      failureThreshold: 3
+
+# -----------------------------------------------------------------------------
+#  Exposition externe (Ingress + TLS)
+# -----------------------------------------------------------------------------
+ingress:
+  enabled: true
+  className: nginx
+
+  # Seul "web" est publie. Les API, la base, Redis et RabbitMQ restent en
+  # ClusterIP, donc inaccessibles depuis l'exterieur du cluster.
+  host: dotnetgigs.localhost
+
+  annotations:
+    # Exigence de l'enonce : les apps ne doivent etre accessibles qu'en HTTPS.
+    # Toute requete HTTP est redirigee en 308 vers HTTPS.
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "16m"
+
+  tls:
+    enabled: true
+    # Nom du Secret de type kubernetes.io/tls contenant le certificat.
+    secretName: dotnetgigs-tls
+    # Si "create" vaut true, le chart cree lui-meme le Secret a partir des
+    # valeurs cert/key ci-dessous (PEM). Sinon le Secret doit preexister :
+    # c'est ce que fait scripts/generate-tls-cert.ps1, qui evite de stocker
+    # une cle privee dans le depot Git.
+    create: false
+    cert: ""
+    key: ""
+
+# -----------------------------------------------------------------------------
+#  Politiques reseau
+# -----------------------------------------------------------------------------
+#  ATTENTION : les NetworkPolicy ne sont appliquees que si le CNI du cluster
+#  les implemente. kindnet (CNI par defaut de kind) les ACCEPTE sans jamais les
+#  appliquer : le cluster kind du projet utilise donc Calico
+#  (voir infra/kind/kind-cluster.yaml). Azure AKS avec Azure CNI + Calico ou
+#  Cilium les applique egalement.
+# -----------------------------------------------------------------------------
+networkPolicies:
+  enabled: true
+
+  # Politique "deny all" sur le trafic entrant du namespace : tout ce qui n'est
+  # pas explicitement autorise ensuite est refuse.
+  defaultDenyIngress: true
+
+  # Namespace de l'ingress controller, autorise a joindre "web".
+  ingressControllerNamespace: ingress-nginx
+
+  # Namespaces autorises a scraper les metriques / collecter les logs.
+  monitoringNamespaces:
+    - monitoring
+    - logging
+
+# -----------------------------------------------------------------------------
+#  Divers
+# -----------------------------------------------------------------------------
+
+# Budget de disponibilite : empeche kubectl drain de supprimer tous les
+# replicas d'un coup lors d'une maintenance de noeud.
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Annotations ajoutees aux pods des microservices, pour que Prometheus les
+# decouvre automatiquement si la decouverte par annotations est activee.
+podAnnotations: {}
+
+terminationGracePeriodSeconds: 30

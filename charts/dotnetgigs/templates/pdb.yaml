@@ -1,0 +1,38 @@
+{{/*
+=============================================================================
+  PodDisruptionBudget
+=============================================================================
+
+Protege la disponibilite lors des operations VOLONTAIRES sur le cluster :
+mise a jour des noeuds, "kubectl drain", redimensionnement du pool AKS.
+Sans PDB, un drain peut evincer d'un seul coup tous les replicas d'un service
+et provoquer une coupure, alors meme que le Deployment est configure en
+plusieurs replicas.
+
+N'est cree que pour les composants ayant au moins 2 replicas (ou pilotes par un
+HPA dont le minimum est >= 2) : un PDB sur un composant a instance unique
+empecherait purement et simplement tout drain du noeud.
+*/}}
+{{- if .Values.podDisruptionBudget.enabled -}}
+{{- $root := . -}}
+{{- range $name, $c := .Values.microservices }}
+{{- if $c.enabled }}
+{{- $minReplicas := ternary (int ($c.hpa.minReplicas | default 1)) (int ($c.replicaCount | default 1)) (and $c.hpa $c.hpa.enabled) }}
+{{- if ge $minReplicas 2 }}
+{{- $tier := ternary "frontend" "backend" (eq $name "web") }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "dotnetgigs.labels" (dict "ctx" $root "component" $name "tier" $tier) | nindent 4 }}
+spec:
+  minAvailable: {{ $root.Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "dotnetgigs.selectorLabels" (dict "ctx" $root "component" $name) | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

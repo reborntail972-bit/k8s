@@ -1,0 +1,96 @@
+# Cluster kind de developpement pour le projet DotNetGigs
+#
+# Creation :
+#   kind create cluster --config infra/kind/kind-cluster.yaml
+#
+# 3 noeuds : 1 control-plane (qui porte l'ingress controller) + 2 workers.
+# Les workers portent des etiquettes "role" exploitees par les regles
+# d'affinite du chart Helm (voir charts/dotnetgigs/values.yaml).
+apiVersion: kind.x-k8s.io/v1alpha4
+kind: Cluster
+name: dotnetgigs
+
+networking:
+  # Desactive le CNI par defaut (kindnet) pour installer Calico, car kindnet
+  # n'implemente PAS les NetworkPolicy : sans Calico les regles du chart
+  # seraient acceptees par l'API mais jamais appliquees.
+  disableDefaultCNI: true
+  podSubnet: "10.244.0.0/16"
+  serviceSubnet: "10.96.0.0/12"
+
+nodes:
+  # ---------------------------------------------------------------- control-plane
+  - role: control-plane
+    labels:
+      ingress-ready: "true"
+      role: edge
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true,role=edge"
+      # ---------------------------------------------------------------------
+      # Exposition des metriques du PLAN DE CONTROLE pour Prometheus.
+      #
+      # Par defaut, kubeadm fait ecouter kube-scheduler, kube-controller-manager
+      # et le point de metriques d'etcd sur 127.0.0.1 UNIQUEMENT. Leurs
+      # metriques sont alors inaccessibles depuis un pod : les cibles
+      # correspondantes restent "down" dans Prometheus, et l'exigence de
+      # l'enonce sur "les metriques de travail du plan de controle" ne peut pas
+      # etre satisfaite.
+      #
+      # On les fait donc ecouter sur toutes les interfaces du noeud.
+      # Acceptable ici : ce noeud est un conteneur sur un reseau Docker local,
+      # non routable depuis l'exterieur. Sur un cluster de production, ces
+      # points de collecte doivent rester restreints et proteges par
+      # authentification.
+      # ---------------------------------------------------------------------
+      - |
+        kind: ClusterConfiguration
+        scheduler:
+          extraArgs:
+            bind-address: "0.0.0.0"
+        controllerManager:
+          extraArgs:
+            bind-address: "0.0.0.0"
+        etcd:
+          local:
+            extraArgs:
+              listen-metrics-urls: "http://0.0.0.0:2381"
+    # Expose les ports 80/443 du cluster vers le host.
+    # On utilise 8000/8443 cote host car les ports 80/443 sont deja pris par le
+    # Kubernetes integre de Docker Desktop. Si celui-ci est desactive, on peut
+    # repasser hostPort a 80 et 443 et recreer le cluster.
+    extraPortMappings:
+      - containerPort: 80
+        hostPort: 8000
+        protocol: TCP
+      - containerPort: 443
+        hostPort: 8443
+        protocol: TCP
+
+  # ---------------------------------------------------------------- worker "apps"
+  # Destine aux microservices sans etat (web, *.api).
+  - role: worker
+    labels:
+      role: apps
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "role=apps"
+
+  # ---------------------------------------------------------------- worker "data"
+  # Destine aux composants avec etat (sql.data, user.data, rabbitmq)
+  # et a la supervision (Prometheus, Elasticsearch).
+  - role: worker
+    labels:
+      role: data
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "role=data"
