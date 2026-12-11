@@ -907,6 +907,15 @@ docker run --rm -v "${PWD}/docs:/work" -w /work alpine:3.21 sh -c `
   "apk add --no-cache rsvg-convert ttf-dejavu >/dev/null && rsvg-convert -w 1770 -o architecture.png architecture.svg"
 ```
 
+Sans Docker (ou s'il n'est pas démarré), Microsoft Edge en mode headless rend le même
+schéma, avec l'avantage de disposer de la police Segoe UI du document :
+
+```powershell
+& "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --headless=new `
+  --disable-gpu --hide-scrollbars --force-device-scale-factor=1.5 --window-size=1180,940 `
+  --screenshot="$PWD\docs\architecture.png" "file:///$($PWD -replace '\\','/')/docs/architecture.svg"
+```
+
 ---
 
 ## 10. Dépannage
