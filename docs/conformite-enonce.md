@@ -11,28 +11,33 @@ trace dans le dépôt · **CHOIX** divergence volontaire et documentée.
 
 ## Verdict
 
-**Toutes les exigences techniques de l'énoncé sont couvertes.** Les écarts restants sont
-administratifs ou liés au rendu, pas à la technique — mais deux d'entre eux suffiraient à
-faire perdre des points, parce que l'énoncé les nomme explicitement.
+**Toutes les exigences techniques de l'énoncé sont couvertes.** Le seul écart restant est
+administratif, pas technique — mais l'énoncé le nomme explicitement, donc il suffirait à
+faire perdre des points.
 
 | | Nombre |
 |---|---|
 | Exigences techniques couvertes | 24 / 24 |
-| Écarts de rendu à corriger | 4 |
+| Écarts de rendu à corriger | 1 (3 résolus depuis) |
 | Points à prouver (faits, mais sans trace dans le dépôt) | 2 |
 | Divergences volontaires et documentées | 5 |
 
-Les quatre écarts, par ordre d'urgence :
+L'écart restant :
 
-1. **Le dépôt n'est pas un dépôt Git.** L'énoncé impose un rendu « via un repos GIT ou
-   SVN », sur « un seul compte par groupe ». Rien n'est versionné aujourd'hui.
-2. **`AUTHORS.TXT` est incomplet** : nom de groupe, section, et un bloc
+1. **`AUTHORS.TXT` est incomplet** : nom de groupe, section, et un bloc
    « À COMPLÉTER » à la place des responsabilités effectives, que l'énoncé exige
-   nommément.
-3. **Le PowerPoint décrit une autre implémentation** que ce dépôt (Traefik, namespace
-   `appscore`, Docker Desktop, 7 Deployments) — voir
-   [revue-presentation-pptx.md](revue-presentation-pptx.md).
-4. **Le schéma d'architecture ne montre pas Grafana**, ajouté après sa réalisation.
+   nommément. Le fichier contient une proposition de répartition à relire et valider
+   par les quatre membres.
+
+Résolus depuis la première rédaction de cet audit :
+
+2. ~~Le dépôt n'est pas un dépôt Git.~~ **Résolu** : dépôt Git initialisé, branche `main`,
+   poussé sur le compte du groupe.
+3. ~~Le PowerPoint décrit une autre implémentation.~~ **Résolu** : le deck a été
+   entièrement réécrit (`projetk8s.pptx`) et vérifié affirmation par affirmation contre
+   le dépôt — voir [revue-presentation-pptx.md](revue-presentation-pptx.md).
+4. ~~Le schéma d'architecture ne montre pas Grafana.~~ **Résolu** : zone `monitoring`
+   portée à quatre composants, PNG régénéré.
 
 ---
 
@@ -151,13 +156,13 @@ Les quatre écarts, par ordre d'urgence :
 | Groupe de 3 ou 4 personnes | **OK** | 4 membres |
 | Nom de groupe enregistré | **ÉCART** | `AUTHORS.TXT` porte encore « (nom de groupe a renseigner) » |
 | Répartition équitable, **≥ 50 % de technique par membre** | **ÉCART** | Une proposition de répartition en 4 lots techniques existe, mais le fichier indique « À COMPLÉTER PAR LE GROUPE » : elle doit être relue et validée |
-| Système de contrôle de sources (encouragé) | **ÉCART** | Aucun dépôt Git initialisé |
+| Système de contrôle de sources (encouragé) | **OK** | Dépôt Git sur la branche `main`, poussé sur le compte du groupe |
 
 ## 10. Soutenance et rendu
 
 | Exigence | État | Remarque |
 |---|---|---|
-| Rendu via un dépôt **GIT ou SVN**, un seul compte par groupe | **ÉCART** | À faire : `git init`, commit, push, puis communiquer l'URL |
+| Rendu via un dépôt **GIT ou SVN**, un seul compte par groupe | **OK** | Dépôt Git poussé sur un seul compte ; reste à communiquer l'URL dans le mail de rendu |
 | `AUTHORS.TXT` : membres (un par ligne) + responsabilités effectives | **ÉCART** | Membres OK, responsabilités à valider, nom de groupe et section à renseigner |
 | Mail à vincent.leclerc@ynov.com, objet contenant **section + nom du projet** | **À FAIRE** | Avant le 11 janvier 2027, 23h59 |
 | Dockerfile de chaque service | **OK** | `appscore/*/Dockerfile` (4 applications + base de données) |
@@ -171,8 +176,8 @@ Les quatre écarts, par ordre d'urgence :
 | Schéma d'architecture : microservices et dépendances | **OK** | [architecture.svg](architecture.svg) |
 | Schéma : Services, ingress, base, bus MQ | **OK** | Tous présents, avec ports et types d'objets |
 | Schéma : flux réseau internes / externes | **OK** | Légende à 4 types de flux : externe HTTPS, interne synchrone, asynchrone AMQP, métriques et logs |
-| Schéma à jour | **ÉCART** | **Grafana n'y figure pas** (ajouté après la réalisation du schéma) |
-| Présentation de 20 min, 4 intervenants | **ÉCART** | Le PowerPoint décrit une autre implémentation : voir [revue-presentation-pptx.md](revue-presentation-pptx.md) |
+| Schéma à jour | **OK** | Grafana ajouté dans la zone `monitoring`, PNG régénéré |
+| Présentation de 20 min, 4 intervenants | **OK** | `projetk8s.pptx`, 15 diapositives, vérifié affirmation par affirmation contre le dépôt : voir [revue-presentation-pptx.md](revue-presentation-pptx.md). Reste à écrire les notes d'orateur et à répartir les prises de parole |
 
 ---
 
@@ -208,12 +213,12 @@ NDJSON · documentation de révision ([questionnaire-comprehension.md](questionn
 
 ## À faire avant le rendu
 
-1. `git init`, premier commit, dépôt distant sur **un seul compte** du groupe, push.
+1. ~~`git init`, premier commit, dépôt distant sur un seul compte du groupe, push.~~ **Fait.**
 2. Compléter `AUTHORS.TXT` : nom de groupe, section, responsabilités validées par les 4.
 3. Pousser les images vers le dépôt privé, le basculer en privé, **garder une preuve**.
-4. Ajouter Grafana au schéma d'architecture, puis régénérer le PNG (commande dans le
-   [README §9](../README.md#9-structure-du-dépôt)).
-5. Corriger le PowerPoint (11 diapositives concernées,
-   [revue-presentation-pptx.md §4](revue-presentation-pptx.md)).
+4. ~~Ajouter Grafana au schéma d'architecture, puis régénérer le PNG.~~ **Fait.**
+5. ~~Corriger le PowerPoint.~~ **Fait** : deck réécrit et vérifié
+   ([revue-presentation-pptx.md](revue-presentation-pptx.md)). Restent les **notes
+   d'orateur**, absentes du paquet, et la répartition des prises de parole.
 6. Envoyer le mail de rendu à vincent.leclerc@ynov.com, objet = section + nom du projet,
    avant le **11 janvier 2027 à 23h59**.

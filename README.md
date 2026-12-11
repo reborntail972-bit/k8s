@@ -897,7 +897,7 @@ projetk8s/
     ├── conformite-enonce.md            # audit exigence par exigence de projet.md
     ├── questionnaire-comprehension.md  # questions/réponses sur tout le projet
     ├── questionnaire-soutenance.md     # questions de jury + preuves à montrer
-    └── revue-presentation-pptx.md      # écarts entre le PowerPoint et ce dépôt
+    └── revue-presentation-pptx.md      # vérification du PowerPoint contre ce dépôt
 ```
 
 Régénérer le PNG après modification du SVG (aucun outil à installer) :

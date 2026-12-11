@@ -1,206 +1,229 @@
-# Revue du PowerPoint `Presentation-DotNetGigs1.pptx` face au dépôt
+# Revue de la présentation — `projetk8s.pptx`
 
-Document analysé : `Presentation-DotNetGigs1.pptx` (15 diapositives, 4 intervenants,
-notes du présentateur présentes), comparé à l'état réel de ce dépôt
-(`charts/dotnetgigs/`, `infra/`, `scripts/`, [README.md](../README.md)).
-
----
-
-## 1. Verdict
-
-**Le PowerPoint n'est pas en accord avec ce dépôt.** Il ne s'agit pas d'erreurs de
-détail : le deck présente une **implémentation différente** du même sujet.
-
-| | Ce que présente le PowerPoint | Ce que contient ce dépôt |
-|---|---|---|
-| Cluster | Docker Desktop, **un seul nœud** | **kind, 3 nœuds** étiquetés `edge`/`apps`/`data` (+ procédure AKS) |
-| Réseau (CNI) | réseau Docker Desktop | **Calico** (`disableDefaultCNI: true`) |
-| Entrée HTTP | **Traefik** | **ingress-nginx** (`className: nginx`) |
-| Namespace | `appscore` | `dotnetgigs` |
-| Objets | **7 Deployments**, stratégie `Recreate` | **4 Deployments + 3 StatefulSets** avec `volumeClaimTemplates` |
-| Chart | `helm/dotnetgigs` | `charts/dotnetgigs` (+ `values-kind.yaml` / `values-aks.yaml`) |
-| NetworkPolicy | **non appliquées** (limite annoncée) | **appliquées et prouvées** par test de connexion |
-| Conteneurs | **en root** (limite annoncée) | **non-root**, `drop: ALL`, `fsGroup` |
-| Métriques plan de contrôle | **4 cibles inaccessibles** (limite annoncée) | **collectées** via `kubeadmConfigPatches`, 18 cibles `up` |
-| Affichage des métriques | **Grafana** + dashboard | Prometheus **et Grafana** (ajouté depuis cette revue : la diapo 10 est désormais conforme sur ce point) |
-| Elasticsearch | HTTPS + mot de passe | **7.17.28 en HTTP sans authentification** |
-| HPA | sur **web**, 1 → 3 → 2 | sur **jobs-api**, 2 → 3 → 4, `min 2 / max 5` |
-| Tags d'images | `web-v1`, `jobs-v1`, `sql-v2` | `dotnetgigs/web:1.0.0`, … `sql-data:1.0.0` |
-| Dépôt | `github.com/dholkawalam4-cmd/dotnetgigs-k8s` | ce dossier **n'est pas encore un dépôt Git** |
-| Preuves | captures dans `docs/preuves/` | dossier **inexistant** ici |
-
-Autrement dit, **deux travaux parallèles existent dans le groupe** : celui décrit par le
-deck (Docker Desktop / Traefik / 7 Deployments) et celui de ce dépôt (kind 3 nœuds /
-Calico / nginx / StatefulSets / Helm multi-environnements).
-
-> ### La décision à prendre avant toute correction
-> Le dépôt rendu et la présentation **doivent décrire le même cluster**. Un jury qui
-> ouvre le README pendant que la diapositive annonce Traefik et un namespace `appscore`
-> posera la question, et la réponse sera coûteuse.
+> **État au 11 décembre 2026.** Deck vérifié : `projetk8s.pptx`, 15 diapositives,
+> 94 006 octets, aucune note d'orateur.
 >
-> Deux chemins possibles :
-> - **A — présenter ce dépôt** : il faut corriger 11 des 15 diapositives (détail en
->   section 4). C'est le chemin recommandé si c'est ce dépôt qui est rendu, parce que
->   l'implémentation y est plus complète sur trois exigences notées de l'énoncé
->   (NetworkPolicy réellement appliquées, métriques du plan de contrôle, cluster
->   multi-nœuds).
-> - **B — présenter l'autre implémentation** : le deck est alors cohérent, mais c'est
->   l'autre dépôt qu'il faut rendre, et ce dossier-ci (README, chart, questionnaires)
->   devient hors sujet.
+> Ce document remplace la revue de `Presentation-DotNetGigs1.pptx`, premier deck
+> abandonné. Les écarts qui motivaient sa réécriture sont rappelés en annexe, pour
+> mémoire : ils sont **tous résolus**.
+
+## Verdict
+
+**Le deck est aligné sur le dépôt.** Sur une quarantaine d'affirmations vérifiables
+une par une contre le code, les manifestes et le rendu du chart, **une seule était
+fausse** ; elle est corrigée (§3). Le reste est exact, parfois au numéro de ligne près.
+
+Les trois points les plus précis, et ceux qui tiendront le mieux devant un jury qui
+vérifie :
+
+- `Startup.cs:97` est **exactement** la ligne qui ouvre RabbitMQ au démarrage ;
+- la distinction entre le **chart** Elasticsearch 7.17.3 et l'**image** 7.17.28 ;
+- l'écart 30 → 34 ressources entre kind et AKS, qui correspond précisément à
+  deux PodDisruptionBudget et deux HorizontalPodAutoscaler supplémentaires.
 
 ---
 
-## 2. Le plus coûteux : le deck annonce des limites que ce dépôt n'a plus
+## 1. Méthode
 
-C'est le point le plus important de cette revue. Trois « limites assumées » présentées
-en diapositives 9, 10 et 14 sont **résolues** dans ce dépôt. Les annoncer serait
-abandonner des points sur des exigences explicitement notées par l'énoncé.
+Le texte des 15 diapositives a été extrait du paquet OOXML (`ppt/slides/slideN.xml`),
+puis chaque affirmation chiffrée ou nominative a été confrontée à sa source dans le
+dépôt :
 
-**2.1 « Le réseau de Docker Desktop n'applique pas les NetworkPolicies »** (diapo 9,
-avec la capture 31 du test deny-all en preuve).
-Dans ce dépôt, le cluster est créé avec `disableDefaultCNI: true` puis reçoit Calico,
-précisément parce que le CNI par défaut accepte les NetworkPolicy sans les appliquer. Le
-cloisonnement est vérifié empiriquement, flux par flux
-([README §7](../README.md#cloisonnement-réseau)) :
-
-```powershell
-kubectl -n dotnetgigs exec deploy/web      -- timeout 5 bash -c "</dev/tcp/sql-data/1433"  # expire : refusé
-kubectl -n dotnetgigs exec deploy/jobs-api -- timeout 5 bash -c "</dev/tcp/sql-data/1433"  # passe : autorisé
-```
-
-L'énoncé exige « au moins une NetworkPolicy ». Passer d'une politique non appliquée à
-une politique prouvée est la différence entre une exigence manquée et une exigence
-démontrée en direct.
-
-**2.2 « Conteneurs exécutés en root »** (diapo 14).
-Ce dépôt applique `capabilities: drop: ALL`, `allowPrivilegeEscalation: false` et une
-exécution non-root — avec la difficulté qui en a découlé et sa solution (Redis et
-RabbitMQ en `CrashLoopBackOff` faute de `CAP_CHOWN`, résolus par démarrage sous l'UID
-applicatif + `fsGroup`). C'est une anecdote technique qui vaut mieux qu'une limite
-avouée.
-
-**2.3 « 4 cibles du plan de contrôle n'exposent leurs métriques que sur localhost »**
-(notes de la diapo 10).
-L'énoncé demande nommément « les métriques de travail du plan de contrôle ». Ce dépôt
-les collecte : `kube-scheduler`, `kube-controller-manager` et etcd sont rendus
-accessibles par `kubeadmConfigPatches` dans
-[infra/kind/kind-cluster.yaml](../infra/kind/kind-cluster.yaml), et les 18 cibles
-Prometheus sont `up`. Démonstration : `scheduler_schedule_attempts_total`,
-`workqueue_adds_total`, `etcd_server_has_leader`.
-
-**2.4 « Un seul nœud : pas de vraie haute disponibilité »** (diapo 14).
-Ce dépôt tourne sur 3 nœuds, avec `podAntiAffinity` qui répartit les réplicas de `web`
-et `jobs-api` sur des nœuds distincts, et des PodDisruptionBudget. La haute
-disponibilité des **données** reste une limite réelle (SQL Server, Redis et RabbitMQ en
-instance unique) : celle-là, il faut la garder.
+| Source de vérité | Ce qu'elle sert à vérifier |
+|---|---|
+| `helm template` sur les deux fichiers de values | Comptes de ressources, réplicas, HPA, PDB |
+| `charts/dotnetgigs/values.yaml` | Demandes CPU, sondes, images, tags |
+| `charts/dotnetgigs/templates/` | NetworkPolicy, RBAC, contextes de sécurité |
+| `infra/kind/kind-cluster.yaml` | Nœuds, étiquettes, ports hôte, plan de contrôle |
+| `infra/monitoring/`, `infra/logging/` | Versions, affinités, parseurs, objets Kibana |
+| `appscore/` | `Startup.cs`, Dockerfile SQL |
+| `projet.md` | Ce que l'énoncé exige réellement |
 
 ---
 
-## 3. Ce qui est juste et doit être conservé
+## 2. Affirmations vérifiées
 
-La structure du deck est bonne et n'est pas à refaire :
+### Chiffres globaux (diapositives 3 et 7)
 
-- **Découpage en 4 parties pour 4 intervenants**, environ 5 minutes chacune : exactement
-  le bon format pour 20 minutes, et cela montre au jury que chacun a une part technique.
-- **Diapo 2 (déroulé)**, **diapo 3 (les 6 familles d'exigences)**, **diapo 12 (ce que
-  nous avons vérifié)**, **diapo 13 (plan de démo chronométré)**, **diapo 14 (limites et
-  prochaines étapes)** : cette ossature est la bonne, seul le contenu factuel doit être
-  réaligné.
-- **Diapo 4 — le parcours d'une candidature** est l'une des meilleures idées du deck, et
-  elle est **exacte** y compris sur le point d'analyse délicat : « Web n'appelle que Jobs
-  API et Identity API ; Applicants API est alimenté uniquement par RabbitMQ ». C'est
-  précisément la divergence avec l'énoncé que ce dépôt documente aussi. À garder mot
-  pour mot.
-- **Annoncer les limites soi-même avant que la question soit posée** (note de la diapo 9)
-  est la bonne tactique de soutenance. On change les limites, pas la tactique.
-- **Multi-stage, image SQL Server réécrite, validation préalable en Docker Compose**
-  (diapo 6) : conforme au dépôt sur le fond. Les Dockerfile fournis sont bien
-  multi-stage (`sdk` pour compiler, `aspnet` pour exécuter), et les trois modifications
-  de configuration du dépôt correspondent (mot de passe sorti de l'image, attente
-  active, seed idempotent).
-- **Helm sans contrôleur d'ingress** (diapo 11) : conforme à l'énoncé et au chart.
-- **Valeurs de ressources web, 3 API et Redis** (diapo 8) : identiques au dépôt.
+| Affirmation | Vérification |
+|---|---|
+| 5 images construites, tags `1.0.0`, jamais `latest` | 5 Dockerfile hors `.debug` ; 5 `repository: dotnetgigs/*` en `1.0.0`. Redis et RabbitMQ sont des images amont, non construites |
+| 7 composants déployés | 4 Deployment + 3 StatefulSet |
+| 30 ressources générées, 34 sur AKS | `helm template` : 30 et 34 exactement |
+| AKS : « plus de HPA et de PDB » | PDB 2 → 4, HPA 1 → 3 |
+| `values-kind.yaml` et `values-aks.yaml` | Les deux existent |
+| Pas de contrôleur d'ingress dans le chart | Seul `ingressClassName: nginx` est référencé, conformément à l'énoncé |
+| Services non préfixés, une release par namespace | Le rendu produit `name: web`, pas `name: dotnetgigs-web` |
+| « `helm lint`, puis `kubectl apply --dry-run=server` » | Non scripté, mais documenté en [README §5](../README.md). La formulation « validé avant déploiement » est donc honnête : c'est une étape manuelle |
+
+### Cluster et réseau (diapositives 4, 5, 6, 10)
+
+| Affirmation | Vérification |
+|---|---|
+| 3 nœuds `role=edge` / `role=apps` / `role=data` | Étiquettes conformes ; noms `dotnetgigs-control-plane`, `-worker`, `-worker2` |
+| Calico remplace kindnet, qui n'applique pas les NetworkPolicy | `disableDefaultCNI: true` et installation de Calico |
+| Affinités préférées, jamais obligatoires | `preferredDuringSchedulingIgnoredDuringExecution` partout |
+| Métriques scheduler, controller-manager et etcd ouvertes aux pods | `bind-address: "0.0.0.0"` pour les deux premiers, `listen-metrics-urls: "http://0.0.0.0:2381"` pour etcd |
+| 7 NetworkPolicy, refus par défaut en entrée | 7 objets, dont `default-deny-ingress` |
+| `web` → `jobs-api` et `identity-api` autorisé, port 80 | `apis-allow-web` sélectionne **exactement** ces deux composants |
+| `web` → `applicants-api` **bloqué** | `applicants-api` n'apparaît dans **aucune** règle d'entrée : le refus par défaut s'applique |
+| `jobs-api` et `applicants-api` → `sql-data` en 1433 | `sql-data-allow-apis`, ces deux-là seulement |
+| `identity-api` → `user-data` en 6379 | `user-data-allow-identity` |
+| 3 flux AMQP vers `rabbitmq` | `rabbitmq-allow-apis` : les trois API, port 5672 |
+| `web` joignable depuis l'ingress | `web-allow-ingress-controller`, par namespace `ingress-nginx` |
+| Renommages RFC 1035 (`jobs.api` → `jobs-api`…) | Un nom de Service ne peut pas contenir de point ; variables d'environnement surchargées en conséquence |
+| `https://dotnetgigs.localhost:8443` | `extraPortMappings` : 80 → 8000 et 443 → 8443 |
+
+La thèse défendue à la diapositive 5 — **`web` n'appelle jamais `applicants-api`, le
+lien passe par RabbitMQ** — est bien ce que le chart implémente. Le schéma de la
+diapositive 4 est juste jusqu'au détail des ports affichés : trois « AMQP », deux
+« 1433 », un « 6379 ».
+
+### Ressources et autoscaling (diapositive 9)
+
+| Affirmation | Vérification |
+|---|---|
+| Demande CPU de 4m imposée pour `web` | `cpu: 4m` |
+| `jobs-api` : demande 500m | `cpu: 500m` |
+| Cible CPU du HPA à 70 % | `targetCPUUtilizationPercentage: 70` |
+| HPA sur `jobs-api` seulement en local | 1 HPA sur kind, 3 sur AKS (dont `web`) |
+| `--set microservices.web.hpa.enabled=true` | Chemin de clé correct |
+
+> **À savoir pour les questions.** `maxReplicas` vaut **5**, alors que le deck annonce
+> « de 2 à 4 réplicas ». Ce n'est pas une erreur : 4 est le palier mesuré. Réponse à
+> préparer : « le plafond est à 5, la charge s'est stabilisée à 4 ».
+
+### Sécurité (diapositives 10 et 11)
+
+| Affirmation | Vérification |
+|---|---|
+| Certificat auto-signé avec SAN, HTTP redirigé en 308 | `subjectAltName` dans `generate-tls-cert.ps1` ; annotations `ssl-redirect` et `force-ssl-redirect` |
+| `SA_PASSWORD` retiré du Dockerfile | Absent de `appscore/Database/Dockerfile`, avec la justification `docker history` en commentaire |
+| `drop: ALL`, escalade interdite | 7 workloads sur 7 |
+| Redis et RabbitMQ en non-root avec `fsGroup` | `runAsNonRoot: true`, `fsGroup: 1000` et `999` |
+| RBAC : `get`, `list`, `watch` sur une seule ConfigMap nommée | `resourceNames: ["identity-api-config"]` |
+| `automountServiceAccountToken: false` sur les autres services | 6 workloads sur 7 ; seul le ServiceAccount d'`identity-api` a le jeton |
+| Mot de passe SQL dans un Secret | `secret-sql.yaml` |
+
+### Sondes (diapositive 8)
+
+| Affirmation | Vérification |
+|---|---|
+| `web` : `GET /` en préparation, TCP 80 en vivacité | Conforme |
+| `jobs-api` : `GET /api/jobs` (interroge la base) | Conforme |
+| `applicants-api` : `GET /api/applicants` | Conforme |
+| `sql-data` : `sqlcmd`, 2 bases présentes | La sonde compte bien **exactement** 2 bases via `sys.databases` |
+| `rabbitmq` : `check_port_connectivity` / `ping` | `rabbitmq-diagnostics -q check_port_connectivity` et `-q ping` |
+| Vivacité en simple TCP, volontairement | Justification présente en commentaire dans les values |
+
+### Observabilité (diapositives 12, 13, 14)
+
+| Affirmation | Vérification |
+|---|---|
+| Plan de contrôle : apiserver, scheduler, controller-manager, etcd | 3 `job_name` ajoutés, + apiserver fourni par le chart |
+| Prometheus et Grafana sur le nœud `role=data` | Affinité `values: ["data"]` dans les deux fichiers de values |
+| Grafana sans état, source en lecture seule | `persistence.enabled: false`, `editable: false` |
+| Chart `grafana-community` 15.0.0, `grafana/grafana` déprécié | `$GRAFANA_CHART = "15.0.0"` ; le chart historique est `deprecated: true` |
+| Option `-SkipGrafana` | Présente dans `deploy-observability.ps1` |
+| `metrics-server` ≠ `kube-state-metrics` | Distinction correcte : le premier alimente le HPA, le second décrit l'état des objets |
+| Elasticsearch / Kibana en 7.17.28 | `imageTag: "7.17.28"` sur un chart 7.17.3 |
+| L'image 7.17.3 plante sous cgroups v2 (WSL2) | La `NullPointerException` du JDK est documentée dans `elasticsearch-values.yaml` |
+| Le parseur Fluent Bit absorbe les codes ANSI | Regex `(?:\x1b\[[0-9;]*m)*`, et traduction `fail` → `ERROR` |
+| Fluent Bit en DaemonSet, ~40 Mio par nœud | DaemonSet confirmé ; l'empreinte est l'ordre de grandeur usuel face à Fluentd |
+| Objets Kibana versionnés | `dotnetgigs-*`, tableau de bord « Logs applicatifs », recherche « Erreurs applicatives (level=ERROR / HTTP 5xx) » |
+
+### Divers
+
+| Affirmation | Vérification |
+|---|---|
+| Les 4 noms de la diapositive 1 | Identiques à `AUTHORS.TXT` |
+| « Le code C# n'a pas été modifié » | Modifications limitées au Dockerfile SQL, au script de seed et aux healthchecks de `docker-compose` |
 
 ---
 
-## 4. Corrections diapositive par diapositive (chemin A)
+## 3. Corrections appliquées
 
-| Diapo | Ce que dit la diapo | Ce que fait ce dépôt | Action |
-|---|---|---|---|
-| 1 | « Soutenance du 11 janvier 2027 » | — | OK |
-| 2 | « Intervenant 1 … 4 » | — | **Remplacer par les vrais prénoms** (la note du deck le demande déjà) |
-| 3 | 6 familles d'exigences | — | OK |
-| 4 | parcours de candidature, 7 composants | conforme | OK, à garder |
-| 5 | schéma d'architecture (Traefik, 1 nœud) | `docs/architecture.svg` (nginx, 3 nœuds, ns `dotnetgigs`) | **Remplacer l'image** par `docs/architecture.png` |
-| 6 | tags `web-v1`, `jobs-v1`, `sql-v2` | `dotnetgigs/<service>:1.0.0` | Corriger les tags ; ajouter **pourquoi pas `latest`** (Kubernetes force `imagePullPolicy: Always`, incompatible avec les images locales de kind) |
-| 7 | « 7 Deployments », « Recreate », namespace `appscore`, volumes SQL 10Gi / RabbitMQ 2Gi / Redis 1Gi, ConfigMap pour les adresses d'API | **4 Deployments + 3 StatefulSets**, ns `dotnetgigs`, SQL **8Gi** / RabbitMQ 2Gi / Redis **2Gi**, Secret avec **chaînes de connexion complètes** | **Refaire la diapo** : StatefulSet (identité stable + PVC par réplica), 31 ressources, et pourquoi le Secret porte les chaînes entières (Kubernetes ne sait pas interpoler un Secret au milieu d'une variable d'environnement) |
-| 8 | SQL « 1 / 2 CPU, 2Gi / 4Gi » ; HPA « web 1 → 3 → 2 » ; « sur un seul nœud l'affinité est toujours respectée » | SQL **500m / 1500m, 2Gi / 3Gi** ; HPA **jobs-api 2 → 3 → 4, min 2 / max 5** ; **3 nœuds**, affinité + anti-affinité réellement discriminantes | Corriger le tableau SQL ; **refaire le bloc HPA** avec le tableau de mesures (89 % → 3 réplicas à t+40 s, 79 % → 4 à t+280 s) ; expliquer **pourquoi le HPA n'est pas sur `web`** (demande imposée de 4m contre ~3m consommés au repos = 75 %, le HPA serait collé à `maxReplicas`) ; ajouter l'**anti-affinité** et le **PodDisruptionBudget** |
-| 9 | Traefik ; « ServiceAccount dédié **sans aucun droit** » ; « 6 flux autorisés » ; **limite** NetworkPolicy non appliquées | ingress-nginx ; Role **`get`/`list`/`watch` sur une seule ConfigMap nommée** + `automountServiceAccountToken: false` sur les autres ; **7 NetworkPolicy** (refus par défaut + 5 flux + supervision) ; **appliquées par Calico et prouvées** | **Diapo la plus à refaire** : supprimer la limite (§2.1), corriger l'ingress et le RBAC, ajouter le durcissement des conteneurs (§2.2) et le fait que les sondes du kubelet passent malgré le refus par défaut |
-| 10 | Grafana + dashboard ; Elasticsearch HTTPS + mot de passe ; limite des 4 cibles | **Prometheus + Grafana** (ajoutés au dépôt, tableau de bord versionné en JSON) ; ES **7.17.28 en HTTP sans auth** ; **18 cibles `up`** dont le plan de contrôle | **Grafana : conforme, à garder** — préciser que le tableau de bord est *versionné dans le dépôt* et Grafana *sans état* ; supprimer la limite (§2.3) ; nommer les **4 familles de métriques** exigées et la distinction **metrics-server ≠ kube-state-metrics** ; corriger la configuration Elasticsearch |
-| 11 | `helm upgrade --install dotnetgigs helm/dotnetgigs -n appscore` ; « révision 4 » ; `--take-ownership` ; « Secrets créés hors du chart » | `charts/dotnetgigs`, `-n dotnetgigs`, `-f values-kind.yaml` ; le Secret SQL **est** dans le chart, seul le **Secret TLS** est créé hors chart par script | Corriger la commande ; retirer `--take-ownership` et la révision 4 (spécifiques à l'autre implémentation) ; préciser « clé privée TLS jamais versionnée » au lieu de « Secrets hors du chart » ; ajouter **`values-kind` / `values-aks`** comme preuve d'adaptabilité |
-| 12 | 9 vérifications, « captures dans `docs/preuves` » | dossier **absent** de ce dépôt ; les mesures sont dans le README | **Refaire les captures** sur ce cluster, ou renvoyer aux tableaux de mesures du README. Ajouter la vérification **NetworkPolicy** et **plan de contrôle** |
-| 13 | démo : Grafana puis Kibana | Prometheus + **Grafana** + Kibana | Garder Grafana (`localhost:3000`, `admin` / `dotnetgigs`) et ajouter Prometheus → Targets ; ajouter **la preuve du cloisonnement** et **`auth can-i`** (10 s chacune, très payantes) ; URL `https://dotnetgigs.localhost:8443` |
-| 14 | 5 limites dont 3 obsolètes | voir §2 | **Remplacer** par les limites réelles : certificat auto-signé, Secrets en base64 dans etcd, pas de restriction d'egress, SQL/Redis/RabbitMQ en instance unique, Elasticsearch single-node sans auth, pas de CI/CD, .NET Core 2.1 hors support |
-| 15 | `github.com/dholkawalam4-cmd/dotnetgigs-k8s` | ce dossier **n'est pas un dépôt Git** | Trancher quel dépôt est rendu, puis mettre **l'URL réelle du rendu** |
+### Diapositive 8 — quantificateur faux
 
----
+**Avant :** « Trois sondes par composant »
+**Après :** « Sondes de préparation, de vivacité et de démarrage »
 
-## 5. Exigences de l'énoncé couvertes par le dépôt mais absentes du deck
+`user-data` (Redis) n'a que **deux** sondes — préparation et vivacité, toutes deux
+`redis-cli ping`. Le rendu du chart compte **6 `startupProbe` pour 7 composants**.
+Le titre était donc faux, et c'était le genre d'écart qu'un jury trouve en ouvrant
+`values.yaml`.
 
-À ajouter, parce que ce sont des points notés que le deck laisse sur la table :
+La correction retire le quantificateur sans rien perdre : elle décrit les trois types
+de sondes employés dans le projet, sans affirmer que les trois sont sur chaque
+composant. Elle reprend en outre le vocabulaire de l'énoncé, qui n'exige
+([projet.md:69](../projet.md#L69)) que **« les sondes de préparation et les sondes de
+vivacité »** — la sonde de démarrage est un ajout, pas une obligation.
 
-1. **Le cluster de production AKS.** L'énoncé demande « AKS ou en local ». Le deck ne
-   place Azure qu'en « prochaines étapes », alors que le dépôt contient
-   `values-aks.yaml` et la procédure complète (`az aks create --network-policy calico`,
-   étiquetage des nœuds, `nip.io`). C'est l'argument le plus fort de la partie Helm :
-   *même chart, deux environnements, un fichier de values qui change*.
-2. **Le renommage RFC 1035** (`jobs.api` → `jobs-api`) : un détail qui montre qu'on a
-   compris les contraintes de nommage des Services, et qui explique les écarts avec
-   l'énoncé.
-3. **Les trois sondes distinguées** (démarrage / préparation / vivacité) et surtout
-   **pourquoi la vivacité est en TCP** : une sonde HTTP tuerait un pod `web` sain quand
-   une dépendance ralentit.
-4. **Le rôle fonctionnel des étiquettes** : elles pilotent les sélecteurs de Services,
-   les NetworkPolicy, l'affinité et les filtres Kibana. L'énoncé insiste sur
-   l'étiquetage ; le deck n'en dit qu'une ligne (« labels `app:` partout »).
-5. **Le filtre d'erreurs Kibana versionné** en NDJSON
-   ([infra/logging/kibana-saved-objects.ndjson](../infra/logging/kibana-saved-objects.ndjson))
-   et réimportable : le tableau de bord fait partie du livrable, il n'a pas été cliqué
-   la veille.
-6. **Le bug de démarrage d'`identity-api`** (crash 139 sur RabbitMQ non prêt, seul
-   service sans `restart: always` en compose) : la meilleure illustration en une
-   diapositive de ce qu'apporte un orchestrateur.
-7. **Les deux pièges du test de charge** (308 sur une cible HTTP, `-H "Host:"` ignoré
-   en Go) : à garder en réserve pour les questions, pas forcément en diapositive.
+> **Limite subsistante.** Le tableau de cette diapositive n'a que les colonnes
+> *Préparation* et *Vivacité*, et ne liste que 5 des 7 composants (`identity-api` et
+> `user-data` sont absents). Ce n'est pas faux, c'est une sélection. Si vous ajoutez la
+> ligne Redis, mettez un tiret dans une éventuelle colonne *Démarrage*.
+
+### Diapositive 9 — paramètres du test non reproductibles
+
+**Avant :** « Test : load-test.ps1, 3 workers, 420 s. »
+**Après :** « Test : load-test.ps1 -Workers 3 -Duration 420s. »
+
+`-Workers 3` est bien la valeur par défaut, mais `-Duration` vaut **`300s`** par
+défaut, pas 420 s. Un correcteur qui relançait le script obtenait donc une durée et un
+relevé différents de ceux affichés. La commande complète lève l'ambiguïté.
 
 ---
 
-## 6. Ce qu'il faut faire, dans l'ordre
+## 4. Relevés d'exécution à refaire avant la soutenance
 
-1. **Trancher** : quelle implémentation est rendue ? (§1) Tout le reste en dépend.
-2. Si c'est ce dépôt : **initialiser le dépôt Git** et le pousser — il ne l'est pas
-   encore, et l'énoncé exige un rendu Git sur un seul compte du groupe.
-3. **Compléter `AUTHORS.TXT`** : nom de groupe, section, et le bloc « À COMPLÉTER » des
-   responsabilités effectives.
-4. Appliquer les corrections du tableau §4, en commençant par les diapositives **9, 10
-   et 14** : ce sont elles qui coûtent des points en l'état.
-5. **Remplacer le schéma de la diapo 5** par `docs/architecture.png`.
-6. **Refaire les captures de preuve** sur ce cluster (diapo 12), ou renvoyer aux
-   tableaux de mesures du README.
-7. Remplacer « Intervenant 1 … 4 » par les prénoms, et répéter la démo de la diapo 13
-   chronomètre en main.
+Ces quatre chiffres sont des mesures prises sur un cluster à un instant donné : ils ne
+sont pas vérifiables depuis le dépôt et **ne seront pas identiques le jour J**.
+Rejouez-les sur le cluster de démonstration, ou soyez prêt à expliquer l'écart.
+
+| Diapositive | Chiffre | Comment le revérifier |
+|---|---|---|
+| 12 | « 18 cibles de collecte, toutes up » | `kubectl port-forward svc/prometheus-server -n monitoring 9090:80`, puis l'onglet *Targets*. Le décompte des configurations de collecte en donne environ 15 ; l'écart vient probablement de CoreDNS et des endpoints kubelet |
+| 13 | « 2 448 INFO, 3 ERROR, 1 WARNING » | Dépend de la durée de vie du cluster : à recompter dans Kibana |
+| 9 | « 89 % à t+40 s, 79 % à t+280 s, 56 % à t+400 s » | `.\scripts\load-test.ps1 -Workers 3 -Duration 420s` puis `kubectl get hpa -w` |
+| 12 | « ~300 Mio » pour Grafana | La demande déclarée est de 160 Mio ; le relevé inclut le conteneur sidecar. `kubectl top pod -n monitoring` |
 
 ---
 
-### Rappel des deux documents de révision
+## 5. Points restants, hors contenu du deck
 
-- [questionnaire-comprehension.md](questionnaire-comprehension.md) — questions/réponses
-  sur l'ensemble du projet.
-- [questionnaire-soutenance.md](questionnaire-soutenance.md) — questions de jury avec les
-  preuves à montrer.
+1. **Aucune note d'orateur.** Le paquet ne contient pas de `notesSlides`. Pour
+   15 diapositives à 4 intervenants et 20 minutes, rien ne fixe qui dit quoi ni les
+   chiffres à citer. L'ancien deck en avait.
+2. **`AUTHORS.TXT` reste incomplet** : nom de groupe, section, et un bloc
+   « À COMPLÉTER » à la place des responsabilités effectives, que l'énoncé exige
+   nommément. Le fichier contient une proposition de répartition à relire et valider.
+3. **Le deck n'est pas encore suivi par Git**, et `Presentation-DotNetGigs1.pptx` est
+   supprimé du disque sans que la suppression soit enregistrée.
 
-Les deux couvrent Grafana depuis son ajout au dépôt (section G du premier, questions 7.6
-à 7.10 du second).
+---
 
-Les deux décrivent **ce dépôt**. Si le chemin B est retenu (présenter l'autre
-implémentation), ils devront être réécrits en conséquence.
+## Annexe — pourquoi le premier deck a été réécrit
+
+Pour mémoire. `Presentation-DotNetGigs1.pptx` décrivait **une autre implémentation**
+que ce dépôt. Tous ces écarts sont résolus dans `projetk8s.pptx` :
+
+| Ancien deck | Ce dépôt |
+|---|---|
+| Traefik comme contrôleur d'ingress | ingress-nginx |
+| Namespace `appscore` | Namespace `dotnetgigs` |
+| Docker Desktop, 1 nœud | kind, 3 nœuds spécialisés, CNI Calico |
+| 7 Deployments | 4 Deployments + 3 StatefulSets |
+| Tags `web-v1`, `sql-v2` | Tags `1.0.0` immuables |
+| Dépôt `github.com/dholkawalam4-cmd/dotnetgigs-k8s` | Dépôt du groupe |
+| Renvoi vers `docs/preuves`, inexistant | — |
+
+L'ancien deck assumait par ailleurs trois **limites** qui n'en sont pas dans ce dépôt,
+et qu'il ne faut donc surtout pas reprendre à l'oral :
+
+- « les NetworkPolicy ne sont pas appliquées » — elles le sont, Calico les applique, et
+  la diapositive 10 du nouveau deck le prouve par des tests ;
+- « les conteneurs tournent en root » — `drop: ALL` partout, Redis et RabbitMQ en
+  non-root ;
+- « 4 cibles du plan de contrôle sont inaccessibles » — elles sont ouvertes par
+  `kubeadmConfigPatches`.
