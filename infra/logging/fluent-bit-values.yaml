@@ -181,17 +181,78 @@ config:
         Condition Key_value_equals aspnet_level trce
         Set       level TRACE
 
-    # --- 4. Les ecritures sur stderr sont traitees comme des erreurs ----------
-    # Beaucoup de composants non .NET du cluster (RabbitMQ, SQL Server, Redis,
-    # nginx) n'utilisent pas les prefixes ASP.NET. Leur flux stderr reste
-    # cependant un signal d'erreur exploitable : on l'etiquette lorsqu'aucun
-    # niveau n'a ete extrait a l'etape precedente.
+    # --- 3bis. Extraction du niveau des composants ecrits en Go --------------
+    # Les composants Kubernetes (apiserver, scheduler, controller-manager) et
+    # Calico ecrivent LA TOTALITE de leur journal sur stderr, niveau info
+    # compris : c'est le comportement normal de klog, la bibliotheque de
+    # journalisation de l'ecosysteme Go.
+    #
+    # On extrait donc leur niveau reel AVANT la regle 4. Sans cette etape, la
+    # regle 4 les etiquetait tous ERROR et la recherche "level: ERROR" exigee
+    # par l'enonce renvoyait l'essentiel du plan de controle : mesure sur un
+    # cluster de 27 h, 54 585 faux ERROR sur 55 998, soit 97,5 % de bruit.
+    #
+    # Format reconnu :  E1210 12:58:37.197489       1 conn.go:339] message
+    [FILTER]
+        Name          parser
+        Match         kube.*
+        Key_Name      log
+        Parser        klog_level
+        Reserve_Data  On
+        Preserve_Key  On
+
     [FILTER]
         Name      modify
         Match     kube.*
         Condition Key_does_not_exist level
-        Condition Key_value_equals   stream stderr
+        Condition Key_value_equals   klog_level F
+        Set       level CRITICAL
+
+    [FILTER]
+        Name      modify
+        Match     kube.*
+        Condition Key_does_not_exist level
+        Condition Key_value_equals   klog_level E
         Set       level ERROR
+
+    [FILTER]
+        Name      modify
+        Match     kube.*
+        Condition Key_does_not_exist level
+        Condition Key_value_equals   klog_level W
+        Set       level WARNING
+
+    # Le niveau I (info) n'est pas traite ici : il retombe sur la valeur par
+    # defaut INFO de la regle 5, ce qui donne le meme resultat avec un filtre
+    # de moins.
+
+    # --- 4. Les ecritures sur stderr sont traitees comme des erreurs ----------
+    # Les composants non .NET de l'application (RabbitMQ, SQL Server, Redis)
+    # n'utilisent pas les prefixes ASP.NET. Leur flux stderr reste cependant un
+    # signal d'erreur exploitable : on l'etiquette lorsqu'aucun niveau n'a ete
+    # extrait aux etapes precedentes.
+    #
+    # Match_Regex RESTREINT cette regle au namespace de l'application. Le tag
+    # produit par l'entree tail reprend le chemin du fichier, qui contient le
+    # namespace :
+    #   kube.var.log.containers.<pod>_<namespace>_<conteneur>-<id>.log
+    #
+    # Hors de ce namespace, assimiler stderr a une erreur est faux pour tout
+    # composant ecrit en Go, et c'est la cause des 97,5 % de faux ERROR
+    # mentionnes en 3bis. Ailleurs, le niveau vient soit de klog (3bis), soit
+    # de la valeur par defaut (5).
+    #
+    # Le motif est ANCRE sur le debut du tag, avec ^kube et un .* explicite.
+    # Fluent Bit evalue Match_Regex depuis la position 0 du tag : un motif
+    # reduit a "_dotnetgigs_" ne correspond jamais, la regle ne se declenche
+    # nulle part, et les ecritures stderr de RabbitMQ, SQL Server et Redis
+    # retombent silencieusement sur INFO. Verifie sur le cluster.
+    [FILTER]
+        Name        modify
+        Match_Regex ^kube\..*_dotnetgigs_.*
+        Condition   Key_does_not_exist level
+        Condition   Key_value_equals   stream stderr
+        Set         level ERROR
 
     # --- 5. Valeur par defaut ------------------------------------------------
     # Tout document doit porter un champ level, sinon les recherches par
@@ -227,6 +288,20 @@ config:
         # liaison des options de fournisseur depuis la configuration n'existe
         # qu'a partir de .NET Core 3.0 (verifie sur le cluster).
         Regex       ^(?:\x1b\[[0-9;]*m)*(?<aspnet_level>trce|dbug|info|warn|fail|crit)(?:\x1b\[[0-9;]*m)*: (?<logger>[^\[]+)\[(?<event_id>[0-9]+)\]
+
+    [PARSER]
+        Name        klog_level
+        Format      regex
+        # Format klog, commun a tous les composants Kubernetes ecrits en Go :
+        #   <niveau><MMJJ> <hh:mm:ss.micros> <threadid> <fichier>:<ligne>] msg
+        # soit, en exemple reel :
+        #   E1210 12:58:37.197489       1 conn.go:339] Error on socket receive
+        #
+        # Le niveau est la PREMIERE lettre de la ligne : I (info), W (warning),
+        # E (error) ou F (fatal). Cette extraction est ce qui evite d'assimiler
+        # tout le journal du plan de controle a des erreurs, puisque klog ecrit
+        # l'integralite de ses niveaux sur stderr.
+        Regex       ^(?<klog_level>[IWEF])[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]+ +[0-9]+ (?<klog_source>[^ \]]+)\]
 
   # ---------------------------------------------------------------------------
   #  Sortie : Elasticsearch

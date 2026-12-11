@@ -39,7 +39,8 @@
 .PARAMETER SkipGrafana
     Installe Prometheus sans Grafana. L'exigence de l'enonce ("donnees
     affichees dans un Prometheus") reste satisfaite ; cela economise environ
-    300 Mio sur un cluster local contraint.
+    446 Mio sur un cluster local contraint (valeur mesuree par "kubectl top pod",
+    Prometheus n'en utilisant que 260 Mio).
 
 .EXAMPLE
     .\scripts\deploy-observability.ps1 -Context kind-dotnetgigs

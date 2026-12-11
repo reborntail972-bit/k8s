@@ -476,9 +476,11 @@ kubectl get nodes -L role
 
 ### Sondes de préparation et de vivacité
 
-Chaque composant porte trois sondes. Les sondes de préparation de `jobs-api` et
-`applicants-api` **interrogent réellement la base de données** : un pod n'entre dans
-son Service que lorsqu'il peut effectivement servir.
+**Vingt sondes** au total : six de démarrage, sept de préparation, sept de vivacité.
+Seul `user-data` (Redis) n'a pas de sonde de démarrage, étant prêt en moins d'une
+seconde. Les sondes de préparation de `jobs-api` et `applicants-api` **interrogent
+réellement la base de données** : un pod n'entre dans son Service que lorsqu'il peut
+effectivement servir.
 
 ```powershell
 # Détail des sondes d'un service
@@ -486,6 +488,11 @@ kubectl -n dotnetgigs get deploy jobs-api -o jsonpath='{.spec.template.spec.cont
 
 # Un pod non prêt ? La raison est dans les événements
 kubectl -n dotnetgigs describe pod <POD> | Select-String "Readiness|Liveness|Startup"
+
+# Comptage des sondes sur le rendu du chart : 6 / 7 / 7
+helm template dotnetgigs charts/dotnetgigs -f charts/dotnetgigs/values-kind.yaml |
+  Select-String 'startupProbe:|readinessProbe:|livenessProbe:' |
+  Group-Object { $_.Line.Trim() } | Select-Object Count,Name
 ```
 
 | Composant | Démarrage | Préparation | Vivacité |
@@ -559,14 +566,57 @@ kubectl -n dotnetgigs get hpa -w
 .\scripts\load-test.ps1 -Context kind-dotnetgigs -Cleanup
 ```
 
-Résultat mesuré sur le cluster de référence :
+Relevé sur le cluster local (4 CPU alloués à Docker, piles de supervision et de
+journalisation actives) :
 
 | Temps | CPU | Réplicas `jobs-api` |
 |---|---|---|
-| t+40 s | 89 % / 70 % | 2 → **3** |
-| t+120 s | 70 % / 70 % | 3 |
-| t+280 s | 79 % / 70 % | 3 → **4** |
-| t+400 s | 56 % / 70 % | 4 (stabilisé) |
+| t+0 s | 0 % / 70 % | 2 |
+| t+85 s | 50 % / 70 % | 2 |
+| t+137 s | 62 % / 70 % | 2 |
+| t+222 s | 72 % / 70 % | 2 |
+| t+421 s | **74 % / 70 %** | 2 |
+| t+463 s | 0 % / 70 % | 2 |
+
+Charge effectivement appliquée : **128 010 requêtes en 420 s** (305 req/s), dont
+126 368 en 200 et 1 642 en 500.
+
+**Le HPA n'a pas monté en charge, et c'est le comportement correct.** Kubernetes
+applique une tolérance par défaut de 10 % (`--horizontal-pod-autoscaler-tolerance=0.1`) :
+le seuil d'action réel est donc **77 %**, et un pic à 74 % tombe dans la zone morte.
+`kubectl describe hpa jobs-api` le confirme — `ScalingActive: True / ValidMetricFound`,
+et `Events: <none>`.
+
+Deux raisons pour lesquelles le CPU de `jobs-api` plafonne à 74 % sur cette machine :
+
+- **Les trois nœuds kind ne partitionnent pas le CPU.** Chacun déclare `4000m` parce
+  qu'ils voient tous les 4 CPU de l'hôte et se les disputent. Pendant la charge, ces
+  4 CPU sont partagés entre les 3 générateurs, nginx, les 2 pods `web`, les 3 API,
+  SQL Server et l'ensemble des piles `monitoring` et `logging`.
+- **La collecte de logs amplifie la charge d'un facteur 10.** Les 128 010 requêtes ont
+  produit **1 373 421 documents** dans Elasticsearch (ASP.NET Core écrit une dizaine de
+  lignes par requête au niveau `Information`), soit environ 2 290 documents par seconde
+  à parser et expédier — sur le même budget CPU que l'application.
+
+Pour une démonstration de montée en charge fiable, éteindre la pile de journalisation
+le temps du test, puis la rallumer :
+
+```powershell
+kubectl -n logging scale statefulset dotnetgigs-logs-master --replicas=0
+kubectl -n logging scale deploy kibana-kibana --replicas=0
+kubectl -n logging patch ds fluent-bit `
+  -p '{"spec":{"template":{"spec":{"nodeSelector":{"demo/hpa":"off"}}}}}'
+
+# ... test de charge ...
+
+kubectl -n logging patch ds fluent-bit --type=json `
+  -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector"}]'
+kubectl -n logging scale statefulset dotnetgigs-logs-master --replicas=1
+kubectl -n logging scale deploy kibana-kibana --replicas=1
+```
+
+Un DaemonSet ne se met pas à zéro réplica : on lui donne un sélecteur de nœud
+qu'aucun nœud ne satisfait.
 
 Si la colonne `TARGETS` affiche `<unknown>`, metrics-server est absent ou mal
 configuré (sur kind, `--kubelet-insecure-tls` est indispensable).
@@ -607,10 +657,18 @@ défaut : Calico laisse passer le trafic provenant du nœud vers ses pods locaux
 kubectl -n dotnetgigs get sa,role,rolebinding
 
 # Les droits sont-ils bien limités ?
-kubectl auth can-i --as=system:serviceaccount:dotnetgigs:identity-api get configmaps -n dotnetgigs   # yes
-kubectl auth can-i --as=system:serviceaccount:dotnetgigs:identity-api get secrets    -n dotnetgigs   # no
-kubectl auth can-i --as=system:serviceaccount:dotnetgigs:identity-api list pods      -n dotnetgigs   # no
+$SA = "system:serviceaccount:dotnetgigs:identity-api"
+kubectl auth can-i --as=$SA get configmaps/identity-api-config -n dotnetgigs   # yes
+kubectl auth can-i --as=$SA get configmaps                     -n dotnetgigs   # no
+kubectl auth can-i --as=$SA get secrets                        -n dotnetgigs   # no
+kubectl auth can-i --as=$SA list pods                          -n dotnetgigs   # no
+kubectl auth can-i --as=$SA delete configmaps                  -n dotnetgigs   # no
 ```
+
+Noter que `get configmaps` **sans nom** répond `no` : le Role porte
+`resourceNames: ["identity-api-config"]`, donc seule la ConfigMap nommée est
+accessible. C'est la démonstration la plus parlante du moindre privilège, et il faut
+interroger la ressource nommée pour obtenir `yes`.
 
 `identity-api` dispose d'un ServiceAccount dédié dont le Role autorise uniquement
 `get`/`list`/`watch` sur **une seule ConfigMap nommée**. Les autres microservices se
@@ -621,7 +679,22 @@ voient retirer le montage automatique du jeton
 
 ```powershell
 kubectl -n monitoring port-forward svc/prometheus-server 9090:80
-# http://localhost:9090  →  Status > Targets
+# http://localhost:9090/targets   —  menu Status > Target health
+```
+
+> **Le menu ne s'appelle plus « Targets ».** Prometheus 3.x a réécrit son interface :
+> l'entrée est désormais **Status > Target health**, et la page regroupe les cibles par
+> pool de collecte repliable, avec un filtre de santé. L'URL `/targets` fonctionne
+> toujours et reste le chemin le plus direct.
+
+Sans navigateur, la liste complète des cibles et de leur santé :
+
+```powershell
+$j = (kubectl -n monitoring exec deploy/prometheus-server -c prometheus-server -- `
+      wget -qO- 'localhost:9090/api/v1/targets?state=active') | ConvertFrom-Json
+
+$j.data.activeTargets | Sort-Object { $_.labels.job } |
+  ForEach-Object { "{0,-32} {1,-6} {2}" -f $_.labels.job, $_.health, $_.scrapeUrl }
 ```
 
 Les **18 cibles de collecte** doivent être `up` :
@@ -744,15 +817,23 @@ kubectl -n logging exec dotnetgigs-logs-master-0 -c elasticsearch -- `
   curl -s "http://localhost:9200/_cat/indices/dotnetgigs*?v&h=index,docs.count,store.size"
 ```
 
-Répartition mesurée sur le cluster de référence :
+Répartition par composant et par niveau :
 
-| Service | Documents | Niveaux |
-|---|---|---|
-| `web` | 2452 | INFO 2448, ERROR 3, WARNING 1 |
-| `jobs-api` | 26 | INFO 25, WARNING 1 |
-| `rabbitmq` | 24 | INFO 24 |
-| `applicants-api` | 12 | INFO 12 |
-| `identity-api` | 8 | INFO 8 |
+```powershell
+kubectl -n logging exec dotnetgigs-logs-master-0 -c elasticsearch -- `
+  curl -s "localhost:9200/dotnetgigs-*/_search?size=0" -H "Content-Type: application/json" `
+  -d '{\"query\":{\"term\":{\"kubernetes.namespace_name.keyword\":\"dotnetgigs\"}},
+       \"aggs\":{\"svc\":{\"terms\":{\"field\":\"kubernetes.container_name.keyword\",\"size\":15},
+       \"aggs\":{\"lvl\":{\"terms\":{\"field\":\"level.keyword\",\"size\":6}}}}}}'
+```
+
+> **Aucun volume absolu n'est indiqué ici volontairement.** Les sondes de préparation
+> interrogent `/api/jobs` et `/` en permanence, et chaque requête produit une dizaine de
+> lignes de log ASP.NET : le nombre de documents croît donc linéairement avec la durée de
+> vie du cluster, sans rapport avec un trafic utilisateur. Un relevé mesuré après 27 h
+> donnait 207 728 documents pour `web`, contre quelques milliers sur un cluster d'une
+> heure. Pour une présentation, utiliser une capture horodatée de sa propre exécution,
+> ou des proportions, jamais un total absolu.
 
 ---
 
@@ -829,7 +910,7 @@ l'interface de Prometheus affiche **une requête à la fois**, alors qu'un table
 montre d'un seul coup l'état de la plateforme. Pour une soutenance de 20 minutes, c'est
 la différence entre saisir sept requêtes PromQL et ouvrir un onglet.
 
-Le coût est connu et accepté : environ **300 Mio** de mémoire sur le nœud `data`.
+Le coût est connu et accepté : environ **446 Mio** de mémoire sur le nœud `data`.
 Sur une machine contrainte, `deploy-observability.ps1 -SkipGrafana` installe Prometheus
 seul sans rien casser — l'exigence de l'énoncé reste couverte.
 

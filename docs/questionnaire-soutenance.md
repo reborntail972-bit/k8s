@@ -371,7 +371,7 @@ notre source de vérité et nos 18 cibles de collecte. Mais son interface affich
 requête à la fois** : pour montrer l'état de la plateforme, il faudrait saisir sept
 requêtes PromQL à la suite. Le tableau de bord Grafana donne la même information d'un
 seul coup d'œil, ce qui est décisif dans une soutenance de 20 minutes. Coût assumé :
-~300 Mio de mémoire, et `deploy-observability.ps1 -SkipGrafana` permet de s'en passer
+~446 Mio de mémoire, et `deploy-observability.ps1 -SkipGrafana` permet de s'en passer
 sur une machine contrainte sans rien perdre de l'exigence.
 
 **7.7 Montrez le tableau de bord.**

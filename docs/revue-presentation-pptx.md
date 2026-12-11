@@ -175,18 +175,44 @@ relevé différents de ceux affichés. La commande complète lève l'ambiguïté
 
 ---
 
-## 4. Relevés d'exécution à refaire avant la soutenance
+## 4. Relevés d'exécution — mesurés le 11 décembre 2026
 
-Ces quatre chiffres sont des mesures prises sur un cluster à un instant donné : ils ne
-sont pas vérifiables depuis le dépôt et **ne seront pas identiques le jour J**.
-Rejouez-les sur le cluster de démonstration, ou soyez prêt à expliquer l'écart.
+Les quatre chiffres d'exécution du deck ont été rejoués sur le cluster
+`kind-dotnetgigs` (3 nœuds, 4 CPU alloués à Docker, piles `monitoring` et `logging`
+actives). **Un seul se confirme.**
 
-| Diapositive | Chiffre | Comment le revérifier |
-|---|---|---|
-| 12 | « 18 cibles de collecte, toutes up » | `kubectl port-forward svc/prometheus-server -n monitoring 9090:80`, puis l'onglet *Targets*. Le décompte des configurations de collecte en donne environ 15 ; l'écart vient probablement de CoreDNS et des endpoints kubelet |
-| 13 | « 2 448 INFO, 3 ERROR, 1 WARNING » | Dépend de la durée de vie du cluster : à recompter dans Kibana |
-| 9 | « 89 % à t+40 s, 79 % à t+280 s, 56 % à t+400 s » | `.\scripts\load-test.ps1 -Workers 3 -Duration 420s` puis `kubectl get hpa -w` |
-| 12 | « ~300 Mio » pour Grafana | La demande déclarée est de 160 Mio ; le relevé inclut le conteneur sidecar. `kubectl top pod -n monitoring` |
+| Diapositive | Chiffre annoncé | Mesuré | Verdict |
+|---|---|---|---|
+| 12 | 18 cibles de collecte, toutes `up` | 18 cibles, 18 `up` | **exact** |
+| 12 | ~300 Mio pour Grafana | **446 Mio** | sous-estimé de 50 % |
+| 13 | 2 448 INFO, 3 ERROR, 1 WARNING | `web` : 207 728 documents | non reproductible |
+| 9 | 89 % à t+40 s, 79 % à t+280 s | **jamais au-delà de 74 %, aucune montée en charge** | non reproductible |
+
+Détail des deux chiffres non reproductibles :
+
+- **Volume de logs.** Il croît linéairement avec la durée de vie du cluster, les sondes
+  de préparation produisant une dizaine de lignes ASP.NET par appel. Aucun total absolu
+  ne doit figurer dans le deck : le remplacer par une capture horodatée.
+- **HPA.** Le pic mesuré est de 74 % pour une cible de 70 %, et le HPA n'a pas agi —
+  correctement, la tolérance par défaut de Kubernetes étant de 10 %, soit un seuil réel
+  de 77 %. La charge a bien porté (128 010 requêtes en 420 s, 305 req/s, 98,7 % en 200),
+  mais les 4 CPU de l'hôte sont partagés entre les générateurs, l'ingress,
+  l'application et les deux piles d'observabilité — et la collecte de logs amplifie la
+  charge d'un facteur 10 (1 373 421 documents produits par ces 128 010 requêtes).
+  Voir le README, section *Autoscaling (HPA)*, pour la procédure d'extinction
+  temporaire de la pile de journalisation.
+
+### Détail des 18 cibles Prometheus
+
+| Job | Cibles |
+|---|---|
+| `kubernetes-service-endpoints` | 7 (3 node-exporter, 2 CoreDNS, kube-state-metrics sur 8080 et 8081) |
+| `kubernetes-nodes` | 3 (kubelet, port 10250) |
+| `kubernetes-nodes-cadvisor` | 3 (`/metrics/cadvisor`) |
+| `kubernetes-api-servers`, `kube-scheduler`, `kube-controller-manager`, `etcd`, `prometheus` | 1 chacun |
+
+L'hypothèse de la revue précédente était la bonne : l'écart avec le décompte statique
+d'environ 15 venait bien de CoreDNS et des endpoints kubelet.
 
 ---
 

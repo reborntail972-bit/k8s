@@ -44,7 +44,7 @@
 #
 #  Sur une machine contrainte, scripts/deploy-observability.ps1 -SkipGrafana
 #  installe Prometheus seul : l'exigence reste couverte, et cela economise
-#  environ 300 Mio de memoire.
+#  environ 446 Mio de memoire (mesure).
 # =============================================================================
 
 # -----------------------------------------------------------------------------

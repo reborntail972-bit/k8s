@@ -395,7 +395,7 @@ assumé : l'interface de Prometheus affiche une requête à la fois, un tableau 
 montre d'un seul coup l'état de la plateforme (pods prêts, redémarrages, CPU/mémoire par
 pod, HPA, nœuds, plan de contrôle). Pour une soutenance de 20 minutes, c'est la
 différence entre saisir sept requêtes PromQL et ouvrir un onglet. Coût connu et
-accepté : ~300 Mio de mémoire ; `deploy-observability.ps1 -SkipGrafana` permet de s'en
+accepté : ~446 Mio de mémoire ; `deploy-observability.ps1 -SkipGrafana` permet de s'en
 passer sur une machine contrainte.
 
 **G9. Qu'y a-t-il dans le tableau de bord, et où est-il stocké ?**
