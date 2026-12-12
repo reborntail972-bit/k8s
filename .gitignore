@@ -47,6 +47,10 @@ charts/**/Chart.lock
 tmp/
 out/
 
+# Fichiers de verrouillage crees par Word, Excel et PowerPoint pendant qu'un
+# document est ouvert (~$projetk8s.pptx). Ils disparaissent a la fermeture.
+~$*
+
 # Reglages locaux de l'outillage de developpement : propres a un poste, sans
 # interet pour le rendu.
 .claude/
